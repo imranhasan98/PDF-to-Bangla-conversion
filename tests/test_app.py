@@ -128,3 +128,21 @@ def test_table_cell_is_one_sentence_names_and_lines_stay(monkeypatch):
     assert "NT Enam" in pg.get_text() and len(pg.get_drawings()) == 6
     pix = pg.get_pixmap()
     assert all(min(pix.pixel(x, 69)[0], pix.pixel(x, 70)[0]) < 200 for x in range(52, 498))   # border not painted over
+
+
+def test_second_checker_catches_leftover_english_and_lost_number():
+    d = pymupdf.open()
+    d.new_page().insert_text((50, 100), "keep the 25 spare disks in the rack")
+    blank = pymupdf.open()
+    blank.new_page()
+    with pytest.raises(app_mod.CheckFailed, match="Ingreji"):
+        app_mod.audit(d.tobytes(), d.tobytes())
+    with pytest.raises(app_mod.CheckFailed, match="25"):
+        app_mod.audit(d.tobytes(), blank.tobytes())
+
+
+def test_checker_selftest_notices_a_broken_checker(monkeypatch):
+    app_mod.checker_selftest()
+    monkeypatch.setattr(app_mod, "audit", lambda *a: None)
+    with pytest.raises(RuntimeError):
+        app_mod.checker_selftest()
