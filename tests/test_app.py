@@ -92,3 +92,39 @@ def test_long_text_is_not_truncated():
     text = "word " * 500
     parts = app_mod.split_text(text.strip(), 450)
     assert max(map(len, parts)) <= 450 and " ".join(parts) == text.strip()
+
+
+def table_pdf():
+    d = pymupdf.open()
+    p = d.new_page()
+    for y in (50, 70, 130):          # borders as thin filled bars, the way Word writes them
+        p.draw_rect(pymupdf.Rect(50, y, 500.5, y + 0.5), fill=(0, 0, 0), width=0)
+    for x in (50, 300, 500):
+        p.draw_rect(pymupdf.Rect(x, 50, x + 0.5, 130.5), fill=(0, 0, 0), width=0)
+    p.insert_text((55, 65), "Work Details")
+    p.insert_text((305, 65), "Technician")
+    p.insert_text((55, 85), "Prepare a recovery plan for the")
+    p.insert_text((55, 99), "storage server and test it.")
+    p.insert_text((305, 85), "NT Enam")
+    return d.tobytes()
+
+
+def test_table_cell_is_one_sentence_names_and_lines_stay(monkeypatch):
+    # fix the cell positions, so the test checks our handling and not table detection
+    class Table:
+        bbox = (50, 50, 500, 130)
+        cells = [(50, 50, 300, 70), (300, 50, 500, 70), (50, 70, 300, 130), (300, 70, 500, 130)]
+
+    class Found:
+        tables = [Table]
+
+    monkeypatch.setattr(pymupdf.Page, "find_tables", lambda self, **kw: Found)
+    d = pymupdf.open(stream=table_pdf(), filetype="pdf")
+    texts = [b["text"] for b in app_mod.get_blocks(d[0])]
+    assert "Prepare a recovery plan for the storage server and test it." in texts
+    assert not any("Enam" in t for t in texts)
+    out, _ = app_mod.translate_pdf(table_pdf(), engines=[("Fake", fake)])
+    pg = pymupdf.open(stream=out, filetype="pdf")[0]
+    assert "NT Enam" in pg.get_text() and len(pg.get_drawings()) == 6
+    pix = pg.get_pixmap()
+    assert all(min(pix.pixel(x, 69)[0], pix.pixel(x, 70)[0]) < 200 for x in range(52, 498))   # border not painted over
