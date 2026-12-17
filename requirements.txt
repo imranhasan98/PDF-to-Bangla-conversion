@@ -1,0 +1,3 @@
+flask
+pymupdf>=1.24
+deep-translator
