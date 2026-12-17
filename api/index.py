@@ -197,23 +197,70 @@ def mix_html(text, bold):
     return "".join(out)
 
 
-def dominant_colour(pix, rect):
-    """Most common colour inside rect = the background behind the text."""
-    x0, y0 = max(int(rect.x0), 0), max(int(rect.y0), 0)
-    x1, y1 = min(int(rect.x1) + 1, pix.width), min(int(rect.y1) + 1, pix.height)
-    n, data, cnt = pix.n, pix.samples, Counter()
-    for y in range(y0, y1):
-        for x in range(x0, x1):
-            i = (y * pix.width + x) * n
-            cnt[(data[i], data[i + 1], data[i + 2])] += 1
-    if not cnt:
-        return (1, 1, 1)
-    return tuple(c / 255 for c in cnt.most_common(1)[0][0])
+NAME_HEADER = re.compile(r"^(technician|name|assigned( to)?|responsible( person)?)$", re.I)
 
 
-def get_blocks(page):
+def table_blocks(page, name_cols):
+    """One paragraph per table cell, so whole sentences reach the translator.
+    Columns that hold people's names are left exactly as they are."""
+    pieces, areas = [], []
+    spans = [sp for b in page.get_text("dict")["blocks"] if b.get("type") == 0
+             for ln in b["lines"] if ln.get("dir", (1, 0))[0] > 0.99
+             for sp in ln["spans"] if sp["text"].strip()]
+    for table in page.find_tables().tables:
+        areas.append(pymupdf.Rect(table.bbox))
+        cells = [pymupdf.Rect(c) for c in table.cells if c]
+        for c in cells:                      # remember name columns (also for later pages)
+            head = page.get_textbox(c).strip()
+            if NAME_HEADER.match(head):
+                name_cols.append((c.x0, c.x1))
+        for cell in cells:
+            mine = [sp for sp in spans if pymupdf.Point((sp["bbox"][0] + sp["bbox"][2]) / 2,
+                                                      (sp["bbox"][1] + sp["bbox"][3]) / 2) in cell]
+            is_header = NAME_HEADER.match(page.get_textbox(cell).strip())
+            if not mine or (not is_header and
+                            any(abs(cell.x0 - a) < 3 and abs(cell.x1 - b) < 3 for a, b in name_cols)):
+                continue
+            lines = []
+            for sp in sorted(mine, key=lambda x: (round(x["origin"][1]), x["bbox"][0])):
+                if lines and abs(sp["origin"][1] - lines[-1][-1]["origin"][1]) < sp["size"] * 0.5:
+                    lines[-1].append(sp)
+                else:
+                    lines.append([sp])
+            para = None
+            for ln in lines:
+                text = "".join(x["text"] for x in ln).strip()
+                rect = pymupdf.Rect(ln[0]["bbox"])
+                for x in ln[1:]:
+                    rect |= pymupdf.Rect(x["bbox"])
+                new = para is None or re.match(r"^([•▪●\-–]|\d+[.)])\s", text) or (
+                    para["last"].endswith((".", ":")) and para["end"] < cell.x0 + cell.width * 0.6)
+                if new:
+                    first = ln[0]
+                    bold = sum(len(x["text"]) for x in ln if x["flags"] & 16 or "bold" in x["font"].lower())
+                    para = {"text": text, "rect": rect, "rects": [rect], "size": first["size"],
+                            "color": first["color"], "bold": bold * 2 > len(text), "rotate": 0,
+                            "align": "left", "cell": cell}
+                    pieces.append(para)
+                else:
+                    para["text"] += " " + text
+                    para["rect"] |= rect
+                    para["rects"].append(rect)
+                para["last"], para["end"] = text, rect.x1
+    for i, pc in enumerate(pieces):          # each paragraph may use its cell down to the next one
+        cell, r = pc["cell"], pc["rect"]
+        below = [o["rect"].y0 for o in pieces[i + 1:] if o["cell"] == cell]
+        first = not any(o["cell"] == cell for o in pieces[:i])   # the first one may start at the cell top
+        up, down = pc["size"] * 0.55, pc["size"] * 0.1   # Bangla line boxes are taller than the glyphs
+        pc["box"] = pymupdf.Rect(r.x0, cell.y0 - up if first else r.y0 - 1, cell.x1 - 1,
+                                 below[0] if below else cell.y1 + down)
+    return pieces, areas
+
+
+def get_blocks(page, name_cols=None):
     """Text pieces of a page. Table cells / columns on the same line are kept apart;
     only consecutive single-column lines are merged into one paragraph."""
+    cells, tables = table_blocks(page, [] if name_cols is None else name_cols)
     pieces = []
     for blk in page.get_text("dict")["blocks"]:
         if blk.get("type") != 0:
@@ -229,6 +276,8 @@ def get_blocks(page):
                 if not sp["text"].strip():
                     continue
                 r = pymupdf.Rect(sp["bbox"])
+                if any((r.tl + r.br) / 2 in t for t in tables):
+                    continue
                 bold = bool(sp["flags"] & 16) or "bold" in sp["font"].lower() or "black" in sp["font"].lower()
                 n = len(sp["text"].strip())
                 last = runs[-1] if runs else None
@@ -249,8 +298,9 @@ def get_blocks(page):
                 run["bold"] = run["bold_n"] * 2 > run["n"]
             if len(runs) == 1 and prev_single is not None and not rotate and not prev_single["rotate"]:
                 run, pr = runs[0], prev_single
-                if abs(run["rect"].x0 - pr["rect"].x0) < 3 and 0 <= run["rect"].y0 - pr["rect"].y1 < pr["size"] * 0.8:
+                if abs(run["rect"].x0 - pr["rect"].x0) < 3 and -pr["size"] * 0.5 <= run["rect"].y0 - pr["rect"].y1 < pr["size"] * 0.8:
                     pr["text"] += " " + run["text"]
+                    pr.setdefault("rects", [pymupdf.Rect(pr["rect"])]).append(run["rect"])
                     pr["rect"] |= run["rect"]
                     continue
             prev_single = runs[0] if len(runs) == 1 else None
@@ -260,6 +310,7 @@ def get_blocks(page):
         if pc["text"] and re.search(r"[^\W\d_]", pc["text"]):  # skip numbers/symbols only
             pc["size"] = max(pc["size"], 6)
             out.append(pc)
+    cells = [c for c in cells if re.search(r"[^\W\d_]", c["text"])]
     W, H = page.rect.width, page.rect.height
     for pc in out:
         r = pc["rect"]
@@ -275,7 +326,7 @@ def get_blocks(page):
         pc["box"] = pymupdf.Rect(r.x0, r.y0 - up, r.x1 + 1, max(r.y1 + 2, min(r.y1 + grow, limit)))
         centered = abs((r.x0 + r.x1) / 2 - W / 2) < 4 and r.width < 0.7 * W and r.height < pc["size"] * 1.8
         pc["align"] = "center" if centered else "left"
-    return out
+    return out + cells
 
 
 def verify(out, n_pages, pages, mapping, links, images):
@@ -300,7 +351,8 @@ def translate_pdf(pdf_bytes, engines=None):
     if doc.page_count > MAX_PAGES:
         raise ValueError(f"PDF-e {doc.page_count} page ache. Ekbare maximum {MAX_PAGES} page dewa jabe.")
 
-    pages = [get_blocks(p) for p in doc]
+    name_cols = []
+    pages = [get_blocks(p, name_cols) for p in doc]
     links = [len(p.get_links()) for p in doc]
     images = [len(p.get_image_info()) for p in doc]
     mapping, used = translate_texts([b["text"] for blocks in pages for b in blocks], engines)
@@ -309,13 +361,12 @@ def translate_pdf(pdf_bytes, engines=None):
     for page, blocks in zip(doc, pages):
         if not blocks:
             continue
-        pix = page.get_pixmap(dpi=72, alpha=False)
         old_links = page.get_links()
         for b in blocks:
-            # copy the background colour next to the text so coloured boxes stay intact
-            b["bg"] = dominant_colour(pix, b["rect"])
-            inner = pymupdf.Rect(b["rect"].x0 + 0.8, b["rect"].y0 + 0.8, b["rect"].x1 - 0.8, b["rect"].y1 - 0.8)
-            page.add_redact_annot(inner if inner.width > 2 and inner.height > 2 else b["rect"], fill=b["bg"])
+            for r in b.get("rects", [b["rect"]]):
+                # only the middle band of each line, so neighbouring lines are not touched
+                cut = r.height * 0.25 if not b["rotate"] else 0.8
+                page.add_redact_annot(pymupdf.Rect(r.x0 + 0.5, r.y0 + cut, r.x1 - 0.5, r.y1 - cut), fill=False)
         # remove old text only, keep images and drawings
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
         for b in blocks:
@@ -326,7 +377,7 @@ def translate_pdf(pdf_bytes, engines=None):
                 "@font-face{font-family:ns;src:url(NotoSans-Regular.ttf);}"
                 "@font-face{font-family:nsb;src:url(NotoSans-Bold.ttf);}"
                 f"*{{font-family:{'bnb' if b['bold'] else 'bn'};font-size:{b['size']:.1f}pt;"
-                f"color:rgb({r},{g},{bl});line-height:1.3;margin:0;text-align:{b['align']};}}"
+                f"color:rgb({r},{g},{bl});line-height:{1.0 if 'cell' in b else 1.2};margin:0;padding:0;text-align:{b['align']};}}"
             )
             spare, _ = page.insert_htmlbox(
                 b["box"],
@@ -367,7 +418,7 @@ def _probe(item):
 
 @app.route("/api/health")
 def health():
-    rep = {"version": "7.0"}
+    rep = {"version": "8.0"}
     missing = [f for f in FONT_FILES if not os.path.exists(os.path.join(FONT_DIR, f))]
     rep["fonts"] = {"ok": not missing, "missing": missing}
     try:  # offline self-test: render a Bangla page and verify it
