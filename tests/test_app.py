@@ -122,10 +122,10 @@ def test_table_cell_is_one_sentence_names_and_lines_stay(monkeypatch):
     d = pymupdf.open(stream=table_pdf(), filetype="pdf")
     texts = [b["text"] for b in app_mod.get_blocks(d[0])]
     assert "Prepare a recovery plan for the storage server and test it." in texts
-    assert not any("Enam" in t for t in texts)
+    assert "NT Enam" in texts
     out, _ = app_mod.translate_pdf(table_pdf(), engines=[("Fake", fake)])
     pg = pymupdf.open(stream=out, filetype="pdf")[0]
-    assert "NT Enam" in pg.get_text() and len(pg.get_drawings()) == 6
+    assert "Enam" not in pg.get_text() and len(pg.get_drawings()) == 6
     pix = pg.get_pixmap()
     assert all(min(pix.pixel(x, 69)[0], pix.pixel(x, 70)[0]) < 200 for x in range(52, 498))   # border not painted over
 
@@ -146,3 +146,20 @@ def test_checker_selftest_notices_a_broken_checker(monkeypatch):
     monkeypatch.setattr(app_mod, "audit", lambda *a: None)
     with pytest.raises(RuntimeError):
         app_mod.checker_selftest()
+
+
+def test_digits_become_bangla_but_codes_and_addresses_stay():
+    assert app_mod.bn_digits("09/12/26, 30-year, 5") == "০৯/১২/২৬, ৩০-year, ৫"
+    for keep in ("192.168.1.10", "10G", "RAID5", "https://a.com/2026"):
+        assert app_mod.bn_digits(keep) == keep
+
+
+def test_names_are_written_in_bangla_letters():
+    assert app_mod.transliterate("NT Abdur Rahman") == "এনটি আবদুর রহমান"
+
+
+def test_number_only_text_is_converted_without_a_translator():
+    d = pymupdf.open()
+    d.new_page().insert_text((50, 100), "14/12/2026")
+    out, used = app_mod.translate_pdf(d.tobytes(), engines=[("Bad", boom)])
+    assert used == [] and "2026" not in pymupdf.open(stream=out)[0].get_text()
