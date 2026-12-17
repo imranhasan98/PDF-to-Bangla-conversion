@@ -25,6 +25,42 @@ WORD = re.compile(r"\b[a-z]{2,}\b")
 BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
+TO_BN = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+# IP addresses, links, e-mails and model codes such as 10G or RAID5 must stay as written
+KEEP = r"https?://\S+|www\.\S+|\S+@\S+|\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d+)?\b|[A-Za-z]+\d[\w.]*|\d+[A-Za-z][\w.]*"
+# common names, spelled properly; other words are asked from a transliteration service
+NAMES = dict(w.split(":") for w in (
+    "nt:এনটি ht:এইচটি jap:জেএপি electrician:ইলেকট্রিশিয়ান imran:ইমরান abdur:আবদুর rahman:রহমান "
+    "abu:আবু sayed:সাঈদ nur:নূর alom:আলম enam:এনাম bdren:বিডিরেন sabbir:সাব্বির ashraful:আশরাফুল "
+    "shafiq:শফিক musa:মুসা ismail:ইসমাইল").split())
+
+
+def bn_digits(text):
+    parts = re.split(f"({KEEP})", text)
+    return "".join(p if i % 2 else p.translate(TO_BN) for i, p in enumerate(parts))
+
+
+def translit_word(word):
+    """A name is written in Bangla letters, never translated by meaning."""
+    known = NAMES.get(word.lower())
+    if known:
+        return known
+    try:
+        r = requests.get("https://inputtools.google.com/request",
+                         params={"text": word, "itc": "bn-t-i0-und", "num": 1}, headers=UA, timeout=6)
+        got = r.json()[1][0][1][0]
+        if BN.search(got):
+            NAMES[word.lower()] = got
+            return got
+    except Exception:
+        pass
+    return word          # better the original spelling than a wrong one
+
+
+def transliterate(text):
+    return bn_digits(re.sub(r"[A-Za-z]+", lambda m: translit_word(m.group()), text))
+
+
 class CheckFailed(RuntimeError):
     """The checker found a problem, so no PDF is handed out."""
 
@@ -218,9 +254,9 @@ def table_blocks(page, name_cols):
             mine = [sp for sp in spans if pymupdf.Point((sp["bbox"][0] + sp["bbox"][2]) / 2,
                                                       (sp["bbox"][1] + sp["bbox"][3]) / 2) in cell]
             is_header = NAME_HEADER.match(page.get_textbox(cell).strip())
-            if not mine or (not is_header and
-                            any(abs(cell.x0 - a) < 3 and abs(cell.x1 - b) < 3 for a, b in name_cols)):
+            if not mine:
                 continue
+            is_name = not is_header and any(abs(cell.x0 - a) < 3 and abs(cell.x1 - b) < 3 for a, b in name_cols)
             lines = []
             for sp in sorted(mine, key=lambda x: (round(x["origin"][1]), x["bbox"][0])):
                 if lines and abs(sp["origin"][1] - lines[-1][-1]["origin"][1]) < sp["size"] * 0.5:
@@ -233,17 +269,17 @@ def table_blocks(page, name_cols):
                 rect = pymupdf.Rect(ln[0]["bbox"])
                 for x in ln[1:]:
                     rect |= pymupdf.Rect(x["bbox"])
-                new = para is None or re.match(r"^([•▪●\-–]|\d+[.)])\s", text) or (
-                    para["last"].endswith((".", ":")) and para["end"] < cell.x0 + cell.width * 0.6)
+                new = para is None or not is_name and (re.match(r"^([•▪●\-–]|\d+[.)])\s", text) or (
+                    para["last"].endswith((".", ":")) and para["end"] < cell.x0 + cell.width * 0.6))
                 if new:
                     first = ln[0]
                     bold = sum(len(x["text"]) for x in ln if x["flags"] & 16 or "bold" in x["font"].lower())
                     para = {"text": text, "rect": rect, "rects": [rect], "size": first["size"],
                             "color": first["color"], "bold": bold * 2 > len(text), "rotate": 0,
-                            "align": "left", "cell": cell}
+                            "align": "left", "cell": cell, "name": is_name}
                     pieces.append(para)
                 else:
-                    para["text"] += " " + text
+                    para["text"] += ("\n" if is_name else " ") + text   # names keep their lines
                     para["rect"] |= rect
                     para["rects"].append(rect)
                 para["last"], para["end"] = text, rect.x1
@@ -307,10 +343,10 @@ def get_blocks(page, name_cols=None):
             pieces.extend(runs)
     out = []
     for pc in pieces:
-        if pc["text"] and re.search(r"[^\W\d_]", pc["text"]):  # skip numbers/symbols only
+        if pc["text"] and re.search(r"[^\W_]", pc["text"]):      # skip symbols only
             pc["size"] = max(pc["size"], 6)
             out.append(pc)
-    cells = [c for c in cells if re.search(r"[^\W\d_]", c["text"])]
+    cells = [c for c in cells if re.search(r"[^\W_]", c["text"])]
     W, H = page.rect.width, page.rect.height
     for pc in out:
         r = pc["rect"]
@@ -395,7 +431,18 @@ def translate_pdf(pdf_bytes, engines=None):
     pages = [get_blocks(p, name_cols) for p in doc]
     links = [len(p.get_links()) for p in doc]
     images = [len(p.get_image_info()) for p in doc]
-    mapping, used = translate_texts([b["text"] for blocks in pages for b in blocks], engines)
+    every = [b for blocks in pages for b in blocks]
+    words = [b["text"] for b in every if not b.get("name") and re.search(r"[^\W\d_]", b["text"])]
+    mapping, used = translate_texts(words, engines)
+    for b in every:
+        src = b["text"]
+        if b.get("name"):
+            mapping[src] = transliterate(src)
+        else:
+            out_text = bn_digits(mapping.get(src, src))
+            if re.search(r"redundan", src, re.I):         # IT term the translators get wrong
+                out_text = out_text.replace("অপ্রয়োজনীয়", "রিডানড্যান্ট")
+            mapping[src] = out_text
     archive = pymupdf.Archive(FONT_DIR)
 
     for page, blocks in zip(doc, pages):
@@ -421,7 +468,7 @@ def translate_pdf(pdf_bytes, engines=None):
             )
             spare, _ = page.insert_htmlbox(
                 b["box"],
-                f"<p>{mix_html(mapping.get(b['text'], b['text']), b['bold'])}</p>",
+                f"<p>{mix_html(mapping.get(b['text'], b['text']), b['bold']).replace(chr(10), '<br>')}</p>",
                 css=css, archive=archive, scale_low=0, rotate=b["rotate"],
             )
             if spare < 0:
@@ -459,7 +506,7 @@ def _probe(item):
 
 @app.route("/api/health")
 def health():
-    rep = {"version": "9.0"}
+    rep = {"version": "10.0"}
     missing = [f for f in FONT_FILES if not os.path.exists(os.path.join(FONT_DIR, f))]
     rep["fonts"] = {"ok": not missing, "missing": missing}
     try:  # offline self-test: render a Bangla page and verify it
