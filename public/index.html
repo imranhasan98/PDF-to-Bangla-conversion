@@ -5,46 +5,48 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PDF to Bangla</title>
 <style>
+  :root{--main:#4f46e5;--ink:#1f2937;--soft:#6b7280;--line:#e5e7eb}
   *{box-sizing:border-box}
-  body{margin:0;padding:20px;font-family:system-ui,"Noto Sans Bengali",sans-serif;background:linear-gradient(135deg,#667eea,#764ba2);min-height:100vh}
-  .card{background:#fff;max-width:1000px;margin:0 auto 16px;padding:24px;border-radius:16px;box-shadow:0 20px 40px rgba(0,0,0,.15)}
-  h1{margin:0 0 4px;font-size:1.7rem;color:#333;text-align:center}
-  .sub{margin:0 0 18px;color:#666;text-align:center}
-  input[type=file]{width:100%;padding:12px;border:2px dashed #bbb;border-radius:10px;background:#fafafa}
+  body{margin:0;padding:32px 16px;font-family:system-ui,"Noto Sans Bengali",sans-serif;background:#f5f6fb;color:var(--ink);min-height:100vh}
+  .card{background:#fff;max-width:720px;margin:0 auto 16px;padding:28px;border-radius:18px;border:1px solid var(--line);box-shadow:0 10px 30px rgba(31,41,55,.06)}
+  .card.viewer{max-width:1000px}
+  h1{margin:0 0 6px;font-size:1.6rem;text-align:center}
+  .health{margin:0 auto 20px;width:fit-content;max-width:100%;padding:5px 14px;border-radius:99px;background:#f3f4f6;font-size:.82rem;color:var(--soft);text-align:center}
+  .health.good{background:#ecfdf3;color:#15803d}.health.bad{background:#fef2f2;color:#b91c1c;border-radius:12px}
+  .health button{flex:none;min-width:0;padding:2px 10px;font-size:.78rem;margin-left:8px}
+  .drop{display:block;padding:36px 16px;border:2px dashed #c7d2fe;border-radius:14px;background:#f8f9ff;text-align:center;cursor:pointer;font-weight:600;color:var(--main);word-break:break-word}
+  .drop:hover,.drop.over{border-color:var(--main);background:#eef2ff}
+  .drop input{position:absolute;opacity:0;width:1px;height:1px}
   .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
-  button,a.dl{flex:1;min-width:140px;padding:12px;border:0;border-radius:10px;font-size:1rem;font-weight:600;color:#fff;text-align:center;
-       text-decoration:none;cursor:pointer;background:linear-gradient(135deg,#667eea,#764ba2)}
-  button.sec{background:#6b7280} a.dl{background:#2e9d4f}
-  button:disabled{opacity:.5;cursor:not-allowed}
-  .bar{height:12px;background:#e5e7eb;border-radius:8px;overflow:hidden;margin-top:14px}
-  .bar>div{height:100%;width:0;background:#2e9d4f;transition:width .3s}
-  #msg{margin-top:10px;font-size:.95rem;color:#374151}
-  #msg.err{color:#c62828}
+  button,a.dl{flex:1;min-width:120px;padding:12px;border:0;border-radius:10px;font:600 1rem inherit;font-family:inherit;color:#fff;text-align:center;text-decoration:none;cursor:pointer;background:var(--main)}
+  button.sec{background:#eef0f4;color:var(--ink)} a.dl{background:#16a34a}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .bar{height:8px;background:var(--line);border-radius:8px;overflow:hidden;margin-top:16px}
+  .bar>div{height:100%;width:0;background:#16a34a;transition:width .3s}
+  #msg{margin-top:10px;font-size:.92rem;color:var(--soft);text-align:center}
+  #msg.err{color:#b91c1c}
   .viewer{display:none}
   .nav{display:flex;gap:8px;align-items:center;justify-content:center;margin-bottom:12px}
-  .nav button{flex:0;min-width:44px;padding:8px 14px}
-  .nav input{width:80px;padding:8px;border:1px solid #ccc;border-radius:8px;text-align:center}
+  .nav button{flex:0;min-width:44px;padding:7px 14px}
+  .nav input{width:70px;padding:7px;border:1px solid var(--line);border-radius:8px;text-align:center}
   .panes{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-  .pane{border:1px solid #e5e7eb;border-radius:10px;padding:8px;background:#f9fafb;text-align:center;min-height:120px}
-  .pane h4{margin:0 0 6px;color:#555;font-size:.9rem}
-  canvas{max-width:100%;height:auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.2)}
-  .wait{color:#888;padding:40px 0}
-  .health{margin-bottom:16px;padding:12px 14px;border-radius:10px;background:#f3f4f6;font-size:.9rem;color:#374151;line-height:1.7}
-  .health.good{background:#e8f5e9}.health.bad{background:#ffebee}
-  .health button{flex:none;min-width:0;padding:4px 10px;font-size:.8rem;margin-left:8px}
-  @media(max-width:700px){.panes{grid-template-columns:1fr}}
+  .pane{border-radius:10px;padding:8px;background:#f8f9fb;text-align:center;min-height:120px}
+  .pane h4{margin:0 0 6px;color:var(--soft);font-size:.85rem}
+  canvas{max-width:100%;height:auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.15)}
+  .wait{color:#9ca3af;padding:40px 0}
+  @media(max-width:700px){.panes{grid-template-columns:1fr}body{padding:12px 8px}.card{padding:18px}}
 </style>
 </head>
 <body>
 <div class="card">
-  <h1>PDF to Bangla</h1>
-  <p class="sub">বড় PDF (এমনকি ১০০০ পৃষ্ঠা) টুকরো টুকরো করে বাংলায় অনুবাদ হয়, সাথে সাথে প্রিভিউ দেখা যায়</p>
-  <div class="health" id="health">⏳ সিস্টেম চেক হচ্ছে...</div>
-  <input type="file" id="file" accept="application/pdf,.pdf">
+  <h1>PDF থেকে বাংলা</h1>
+  <div class="health" id="health">⏳ চেক হচ্ছে...</div>
+  <label class="drop" id="drop"><span id="fname">📄 PDF বেছে নিন বা এখানে ছাড়ুন</span><input type="file" id="file" accept="application/pdf,.pdf"></label>
   <div class="row">
-    <button id="go" type="button">কনভার্ট শুরু করুন</button>
+    <button id="go" type="button">বাংলা করুন</button>
     <button id="stop" type="button" class="sec" disabled>থামান</button>
-    <button id="retry" type="button" class="sec" style="display:none">বাকি পৃষ্ঠা আবার চেষ্টা</button>
+    <button id="retry" type="button" class="sec" style="display:none">আবার চেষ্টা</button>
+    <button id="clear" type="button" class="sec" style="display:none">মুছে ফেলুন</button>
   </div>
   <div class="bar"><div id="fill"></div></div>
   <div id="msg"></div>
@@ -58,8 +60,8 @@
     <button class="sec" id="next" type="button">▶</button>
   </div>
   <div class="panes">
-    <div class="pane"><h4>আসল (Original)</h4><canvas id="c1"></canvas></div>
-    <div class="pane"><h4>বাংলা (Bangla)</h4><div class="wait" id="w2">এই পৃষ্ঠা এখনো তৈরি হয়নি...</div><canvas id="c2" style="display:none"></canvas></div>
+    <div class="pane"><h4>আসল</h4><canvas id="c1"></canvas></div>
+    <div class="pane"><h4>বাংলা</h4><div class="wait" id="w2">তৈরি হচ্ছে...</div><canvas id="c2" style="display:none"></canvas></div>
   </div>
 </div>
 
@@ -154,6 +156,7 @@ async function pump() {
   }
   if (!ready && (failed.length || queue.length)) $('retry').style.display = '';
   $('stop').disabled = true; $('go').disabled = false; $('file').disabled = false;
+  $('clear').style.display = '';
 }
 
 async function pageInfo(doc, n) {
@@ -180,7 +183,7 @@ async function buildDownload() {
     if (srcInfo[n - 1].words >= 2 && !(await pageInfo(check, n)).bangla) throw new Error(`পৃষ্ঠা ${n} এ বাংলা নেই`);
   }
   check.destroy();
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+  const url = dlUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
   const a = document.createElement('a');
   a.className = 'dl'; a.href = url; a.download = fileName.replace(/\.pdf$/i, '') + '_bangla.pdf';
   a.textContent = 'বাংলা PDF ডাউনলোড করুন';
@@ -189,6 +192,26 @@ async function buildDownload() {
   msg(`✅ ${total} পৃষ্ঠা চেক পাস করেছে` +
       (images.length ? ` • লেখা নেই (ছবি/ফাঁকা) এমন পৃষ্ঠা অনুবাদ হয়নি: ${images.slice(0, 20).join(', ')}` : ''));
 }
+
+/* ---------- nothing piles up: release the previous file ---------- */
+let dlUrl = '';
+function reset() {
+  if (dlUrl) URL.revokeObjectURL(dlUrl);
+  if (openEntry && openEntry.doc) openEntry.doc.destroy();
+  if (viewDoc) viewDoc.destroy();
+  dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
+  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = 0;
+  for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
+  $('result').innerHTML = ''; $('viewer').style.display = 'none'; $('fill').style.width = '0';
+  $('retry').style.display = $('clear').style.display = 'none'; msg('');
+}
+const NAME = $('fname').textContent;
+$('file').onchange = () => { reset(); $('fname').textContent = $('file').files[0] ? $('file').files[0].name : NAME; };
+$('clear').onclick = () => { reset(); $('file').value = ''; $('fname').textContent = NAME; };
+for (const t of ['dragover', 'dragleave', 'drop']) $('drop').addEventListener(t, e => {
+  e.preventDefault(); $('drop').classList.toggle('over', t === 'dragover');
+  if (t === 'drop' && !$('file').disabled && e.dataTransfer.files.length) { $('file').files = e.dataTransfer.files; $('file').onchange(); }
+});
 
 /* ---------- preview ---------- */
 async function drawPage(doc, n, canvas, width) {
@@ -219,19 +242,19 @@ $('pg').onchange = () => show(parseInt($('pg').value) || 1);
 /* ---------- live system check (calls /api/health on the deployed server) ---------- */
 async function checkHealth() {
   const box = $('health');
-  box.className = 'health'; box.textContent = '⏳ সিস্টেম চেক হচ্ছে (১৫ সেকেন্ড পর্যন্ত লাগতে পারে)...';
+  box.className = 'health'; box.textContent = '⏳ চেক হচ্ছে...';
   try {
     const res = await fetch('/api/health');
     const r = await res.json();
-    const ok = x => x ? '✅' : '❌';
     box.className = 'health ' + (r.ok ? 'good' : 'bad');
-    box.innerHTML = `<b>${r.ok ? 'সব ঠিক আছে, কনভার্ট করতে পারেন' : 'সমস্যা আছে'}</b>` +
-      `<button id="rechk" class="sec" type="button">আবার চেক</button><br>` +
-      `${ok(r.fonts.ok)} ফন্ট &nbsp; ${ok(r.render.ok)} বাংলা রেন্ডারিং &nbsp; ` +
-      r.engines.map(e => `${ok(e.ok)} ${e.name}${e.ok ? ' (' + e.ms + 'ms)' : ''}`).join(' &nbsp; ') +
-      (r.ok ? '' : '<br>' + (r.engines.every(e => !e.ok) ? 'কোনো অনুবাদক এখন কাজ করছে না, একটু পরে আবার চেক করুন।' : '') +
-        (r.render.error || ''));
-    $('rechk').onclick = checkHealth;
+    const bad = [!r.fonts.ok && 'ফন্ট', !r.render.ok && 'রেন্ডারিং', !(r.checker || {}).ok && 'চেকার',
+                 r.engines.every(e => !e.ok) && 'অনুবাদক'].filter(Boolean);
+    box.textContent = r.ok ? '● প্রস্তুত' : '● সমস্যা: ' + bad.join(', ') + ' ';
+    if (!r.ok) {
+      const again = document.createElement('button');
+      again.className = 'sec'; again.type = 'button'; again.textContent = 'আবার চেক'; again.onclick = checkHealth;
+      box.appendChild(again);
+    }
   } catch (e) {
     box.className = 'health bad';
     box.innerHTML = '❌ সার্ভারের সাথে যোগাযোগ হয়নি (' + e.message + ') <button id="rechk" class="sec" type="button">আবার চেক</button>';
@@ -244,7 +267,7 @@ checkHealth();
 $('go').onclick = async () => {
   const f = $('file').files[0];
   if (!f) return msg('আগে একটা PDF ফাইল বেছে নিন।', true);
-  fileName = f.name; done = {}; failed = []; engines = new Set(); pagesDone = 0; $('result').innerHTML = '';
+  reset(); fileName = f.name;
   msg('PDF পড়া হচ্ছে...');
   try {
     const buf = await f.arrayBuffer();
