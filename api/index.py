@@ -346,6 +346,46 @@ def verify(out, n_pages, pages, mapping, links, images):
         raise CheckFailed("Output check failed: ei tukro 4 MB er beshi boro")
 
 
+def audit(source, out):
+    """Second checker. It does not trust translate_pdf or verify(): it only compares
+    the original PDF with the finished one, so it can catch what they missed."""
+    a = pymupdf.open(stream=source, filetype="pdf")
+    b = pymupdf.open(stream=out, filetype="pdf")
+    if a.page_count != b.page_count:
+        raise CheckFailed("Second check: page sonkhya mile nai")
+    for i, (old, new) in enumerate(zip(a, b), 1):
+        if old.rect != new.rect:
+            raise CheckFailed(f"Second check: page {i} er size bodle geche")
+        flat = " ".join(new.get_text().split())
+        for blk in old.get_text("dict")["blocks"]:
+            for ln in blk.get("lines", []):
+                text = " ".join("".join(sp["text"] for sp in ln["spans"]).split())
+                if (ln["dir"][0] > 0.99 or abs(ln["dir"][1]) > 0.99) and \
+                        len(WORD.findall(re.sub(r"\S+@\S+|https?://\S+|www\.\S+", " ", text))) >= 4 and text in flat:
+                    raise CheckFailed(f"Second check: page {i} e Ingreji theke geche: '{text[:60]}'")
+        lost = numbers(old.get_text()) - numbers(new.get_text())
+        if lost:
+            raise CheckFailed(f"Second check: page {i} theke sonkhya hariye geche: {', '.join(list(lost)[:5])}")
+
+
+def checker_selftest():
+    """Checks the checkers: hand them broken results, both must refuse."""
+    d = pymupdf.open()
+    d.new_page().insert_text((50, 100), "keep the 25 spare disks in the rack")
+    src = d.tobytes()
+    blank = pymupdf.open()
+    blank.new_page()
+    page = [[{"text": "x"}]]
+    for name, check in (("page", lambda: verify(blank.tobytes(), 1, page, {"x": "বাংলা"}, [0], [0])),
+                        ("english", lambda: audit(src, src)),
+                        ("number", lambda: audit(src, blank.tobytes()))):
+        try:
+            check()
+        except CheckFailed:
+            continue
+        raise RuntimeError(f"checker '{name}' vul dhorte pare nai")
+
+
 def translate_pdf(pdf_bytes, engines=None):
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     if doc.page_count > MAX_PAGES:
@@ -399,6 +439,7 @@ def translate_pdf(pdf_bytes, engines=None):
     out = doc.tobytes(garbage=3, deflate=True)
     doc.close()
     verify(out, n_pages, pages, mapping, links, images)   # never hand back a broken PDF
+    audit(pdf_bytes, out)                                 # second, independent check
     return out, used
 
 
@@ -418,7 +459,7 @@ def _probe(item):
 
 @app.route("/api/health")
 def health():
-    rep = {"version": "8.0"}
+    rep = {"version": "9.0"}
     missing = [f for f in FONT_FILES if not os.path.exists(os.path.join(FONT_DIR, f))]
     rep["fonts"] = {"ok": not missing, "missing": missing}
     try:  # offline self-test: render a Bangla page and verify it
@@ -428,9 +469,14 @@ def health():
         rep["render"] = {"ok": True}
     except Exception as e:
         rep["render"] = {"ok": False, "error": str(e)[:150]}
+    try:
+        checker_selftest()
+        rep["checker"] = {"ok": True}
+    except Exception as e:
+        rep["checker"] = {"ok": False, "error": str(e)[:150]}
     with ThreadPoolExecutor(max_workers=len(ENGINES)) as ex:  # live test of every free translator
         rep["engines"] = list(ex.map(_probe, ENGINES))
-    rep["ok"] = rep["fonts"]["ok"] and rep["render"]["ok"] and any(e["ok"] for e in rep["engines"])
+    rep["ok"] = rep["fonts"]["ok"] and rep["render"]["ok"] and rep["checker"]["ok"] and any(e["ok"] for e in rep["engines"])
     return jsonify(rep), (200 if rep["ok"] else 503)
 
 
@@ -453,5 +499,6 @@ def convert():
         _deadline.at = None
     resp = send_file(io.BytesIO(out), mimetype="application/pdf",
                      as_attachment=True, download_name="bangla.pdf")
+    resp.headers["Cache-Control"] = "no-store"      # nothing is kept anywhere
     resp.headers["X-Engine"] = "+".join(used) or "none"
     return resp
