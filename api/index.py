@@ -1,7 +1,10 @@
 import io
 import os
 import re
+import difflib
+import inspect
 import threading
+import unicodedata
 import time
 from urllib.parse import quote
 from collections import Counter
@@ -21,7 +24,7 @@ BN = re.compile(r'[\u0980-\u09FF]')
 TIME_BUDGET = 48                      # seconds; Vercel kills the function at 60
 MAX_OUT_BYTES = 4400 * 1000           # Vercel response limit is 4.5 MB
 _deadline = threading.local()
-WORD = re.compile(r"\b[a-z]{2,}\b")
+WORD = re.compile(r"[^\W\d_]{2,}")      # a word in any script
 BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 
@@ -66,6 +69,8 @@ class CheckFailed(RuntimeError):
 
 
 def numbers(text):
+    text = "".join(str(unicodedata.digit(c)) if c.isdigit() and unicodedata.digit(c, None) is not None else c
+                   for c in text)
     text = text.translate(BN_DIGITS)
     text = re.sub(r"(?<=\d),(?=\d)", "", text)
     # ordinals and "5 million" style amounts are legitimately rewritten in Bangla
@@ -99,7 +104,7 @@ _ms = {"tok": None, "exp": 0}
 _best = [0]
 
 
-def eng_microsoft(texts):
+def eng_microsoft(texts, to="bn"):
     """Microsoft Edge translator (free, batch)."""
     if time.time() > _ms["exp"]:
         r = requests.get("https://edge.microsoft.com/translate/auth", headers=UA, timeout=10)
@@ -112,7 +117,7 @@ def eng_microsoft(texts):
             batch.append(texts[i]); size += len(texts[i]); i += 1
         r = requests.post(
             "https://api-edge.cognitive.microsofttranslator.com/translate",
-            params={"to": "bn", "api-version": "3.0"},
+            params={"to": to, "api-version": "3.0"},
             headers={"Authorization": "Bearer " + _ms["tok"], "Content-Type": "application/json", **UA},
             json=[{"Text": t} for t in batch], timeout=25)
         r.raise_for_status()
@@ -121,7 +126,7 @@ def eng_microsoft(texts):
     return out
 
 
-def _each(fn, texts, limit):
+def _each(fn, texts, limit, to="bn"):
     out, err = {}, []
     end = getattr(_deadline, "at", None)
 
@@ -131,7 +136,7 @@ def _each(fn, texts, limit):
             for part in split_text(t, limit):
                 if end and time.time() > end:
                     return
-                got.append(fn(part))
+                got.append(fn(part, to))
             if all(got):
                 out[t] = " ".join(got)
         except Exception as e:
@@ -144,24 +149,24 @@ def _each(fn, texts, limit):
     return out
 
 
-def g_gtx(t):
+def g_gtx(t, to="bn"):
     r = requests.get("https://translate.googleapis.com/translate_a/single",
-                     params={"client": "gtx", "sl": "auto", "tl": "bn", "dt": "t", "q": t},
+                     params={"client": "gtx", "sl": "auto", "tl": to, "dt": "t", "q": t},
                      headers=UA, timeout=15)
     r.raise_for_status()
     return "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
 
 
-def g_deep(t):
+def g_deep(t, to="bn"):
     from deep_translator import GoogleTranslator
-    return GoogleTranslator(source="auto", target="bn").translate(t)
+    return GoogleTranslator(source="auto", target=to).translate(t)
 
 
-def lingva(t):
+def lingva(t, to="bn"):
     last = None
     for host in ("lingva.ml", "lingva.thedaviddelta.com"):
         try:
-            r = requests.get(f"https://{host}/api/v1/auto/bn/{quote(t, safe='')}", headers=UA, timeout=8)
+            r = requests.get(f"https://{host}/api/v1/auto/{to}/{quote(t, safe='')}", headers=UA, timeout=8)
             r.raise_for_status()
             return r.json()["translation"]
         except Exception as e:
@@ -169,9 +174,9 @@ def lingva(t):
     raise last
 
 
-def mymemory(t):
+def mymemory(t, to="bn"):
     r = requests.get("https://api.mymemory.translated.net/get",
-                     params={"q": t, "langpair": "en|bn"}, headers=UA, timeout=15)
+                     params={"q": t, "langpair": f"Autodetect|{to}"}, headers=UA, timeout=15)
     r.raise_for_status()
     d = r.json()
     if d.get("responseStatus") != 200:
@@ -181,10 +186,10 @@ def mymemory(t):
 
 ENGINES = [
     ("Microsoft", eng_microsoft),
-    ("Google", lambda x: _each(g_gtx, x, 3500)),
-    ("Google-2", lambda x: _each(g_deep, x, 4000)),
-    ("Lingva", lambda x: _each(lingva, x, 800)),
-    ("MyMemory", lambda x: _each(mymemory, x, 450)),
+    ("Google", lambda x, to="bn": _each(g_gtx, x, 3500, to)),
+    ("Google-2", lambda x, to="bn": _each(g_deep, x, 4000, to)),
+    ("Lingva", lambda x, to="bn": _each(lingva, x, 800, to)),
+    ("MyMemory", lambda x, to="bn": _each(mymemory, x, 450, to)),
 ]
 
 
@@ -219,6 +224,109 @@ def translate_texts(texts, engines=None):
     return result, used
 
 
+def translate_plain(texts, to):
+    """Quick translation used only for checking. Missing answers are simply skipped."""
+    out, end = {}, getattr(_deadline, "at", None)
+    for name, fn in ENGINES[_best[0]:] + ENGINES[:_best[0]]:
+        left = [t for t in texts if t not in out]
+        if not left or (end and time.time() > end):
+            break
+        try:
+            out.update({k: v for k, v in fn(left, to).items() if v})
+        except Exception:
+            continue
+    return out
+
+
+STOP = set("the a an of to and in on for is are was were be by with as at or this that it from not "
+           "will can you your has have been which these those their there than then but if".split())
+
+
+def tokens(text):
+    """Comparable fingerprint of a sentence: word beginnings (so 'servers'='server') and numbers."""
+    text = numbers_text(text)
+    return {w[:5] for w in re.findall(r"[^\W_]+", text.lower()) if w not in STOP and (len(w) >= 3 or w.isdigit())}
+
+
+def numbers_text(text):
+    return "".join(str(unicodedata.digit(c)) if c.isdigit() and unicodedata.digit(c, None) is not None else c
+                   for c in text)
+
+
+def similarity(a, b):
+    """0..1 : how much of the meaning words of a is also in b (F-score)."""
+    sa, sb = tokens(a), tokens(b)
+    if not sa or not sb:
+        return 1.0
+    hit = len(sa & sb)
+    if not hit:
+        return 0.0
+    p, r = hit / len(sb), hit / len(sa)
+    return 2 * p * r / (p + r)
+
+
+def mostly_english(t):
+    letters = [c for c in t if c.isalpha()]
+    return bool(letters) and sum(c.isascii() for c in letters) / len(letters) > 0.95
+
+
+FLAG, FAIL = 0.30, 0.08
+
+
+def meaning_agent(pairs, to_en, alternatives):
+    """Meaning checker. It never sees the translator's own opinion; it translates both the
+    original and the Bangla result into English and compares them. Weak ones are retried with
+    the other translators and the best candidate wins.
+    pairs: {original: bangla}   to_en(list) -> {text: english}   alternatives(list) -> {orig: [bangla,..]}
+    Returns (final pairs, weak originals, tested count)."""
+    long = [o for o in pairs if len(o) >= 30 and len(WORD.findall(o)) >= 5]
+    if not long:
+        return dict(pairs), [], 0
+    ref = to_en([o for o in long if not mostly_english(o)])
+    ref.update({o: o for o in long if mostly_english(o)})
+    back = to_en([pairs[o] for o in long])
+
+    def score(o, bn):
+        return similarity(ref[o], back[bn]) if o in ref and bn in back else None
+
+    final = dict(pairs)
+    scores = {o: score(o, pairs[o]) for o in long}
+    weak = [o for o in long if scores[o] is not None and scores[o] < FLAG]
+    if weak:
+        alts = alternatives(weak)
+        cand = {bn for o in weak for bn in alts.get(o, []) if bn not in back}
+        back.update(to_en(list(cand)))
+        for o in weak:
+            best, best_s = final[o], scores[o]
+            for bn in alts.get(o, []):
+                sc = score(o, bn)
+                if sc is not None and sc > best_s:
+                    best, best_s = bn, sc
+            final[o], scores[o] = best, best_s
+    still = [o for o in weak if scores[o] < FLAG]
+    bad = [o for o in still if scores[o] < FAIL]
+    if bad:
+        raise CheckFailed(f"Meaning check failed: onubad ortho milchhe na: '{bad[0][:60]}'")
+    return final, still, len(long)
+
+
+def alternatives_from_engines(texts):
+    out = {t: [] for t in texts}
+    end = getattr(_deadline, "at", None)
+    for name, fn in ENGINES:
+        if end and time.time() > end:
+            break
+        try:
+            got = fn(texts, "bn")
+        except Exception:
+            continue
+        for t in texts:
+            v = got.get(t)
+            if v and good_translation(t, v) and v not in out[t]:
+                out[t].append(v)
+    return out
+
+
 LATIN = re.compile(r"([^\u0980-\u09FF\s]+(?:\s+[^\u0980-\u09FF\s]+)*)")
 
 
@@ -231,6 +339,26 @@ def mix_html(text, bold):
         esc = html.escape(part)
         out.append(f'<span style="font-family:{fam}">{esc}</span>' if LATIN.fullmatch(part) else esc)
     return "".join(out)
+
+
+MARKER = re.compile(r"(\d{1,2}|[A-Za-z])[.)]?|[•▪●\-–\uf0b7]")
+LIST_START = re.compile(r"^(\d{1,2}[.)]|[A-Z][.)]|[•▪●\-–\uf0b7])\s")
+
+
+def continues(prev, run):
+    """Is this line the wrapped rest of the previous paragraph?"""
+    size = prev["size"]
+    if abs(run["size"] - size) > 0.6 or "...." in prev["text"] + run["text"] or LIST_START.match(run["text"]):
+        return False
+    if not -size * 0.5 <= run["rect"].y0 - prev["last_rect"].y1 < size * 0.8:
+        return False
+    if prev["all_bold"] and not run["bold"]:          # heading followed by normal text
+        return False
+    indent = run["rect"].x0 - prev["last_rect"].x0
+    if not (abs(indent) < 3 or (prev["lines"] == 1 and LIST_START.match(prev["text"]) and 0 < indent < 40)):
+        return False
+    # a short line that ends a sentence closes the paragraph
+    return not (prev["last"].endswith((".", ":", ".”", '."')) and prev["last_rect"].x1 < run["rect"].x1 - size * 4)
 
 
 NAME_HEADER = re.compile(r"^(technician|name|assigned( to)?|responsible( person)?)$", re.I)
@@ -298,10 +426,10 @@ def get_blocks(page, name_cols=None):
     only consecutive single-column lines are merged into one paragraph."""
     cells, tables = table_blocks(page, [] if name_cols is None else name_cols)
     pieces = []
+    prev = None
     for blk in page.get_text("dict")["blocks"]:
         if blk.get("type") != 0:
             continue
-        prev_single = None
         for ln in blk["lines"]:
             dx, dy = ln.get("dir", (1, 0))
             rotate = {(1, 0): 0, (0, -1): 90, (-1, 0): 180, (0, 1): 270}.get((round(dx, 2), round(dy, 2)))
@@ -332,14 +460,22 @@ def get_blocks(page, name_cols=None):
             for run in runs:
                 run["text"] = run["text"].strip()
                 run["bold"] = run["bold_n"] * 2 > run["n"]
-            if len(runs) == 1 and prev_single is not None and not rotate and not prev_single["rotate"]:
-                run, pr = runs[0], prev_single
-                if abs(run["rect"].x0 - pr["rect"].x0) < 3 and -pr["size"] * 0.5 <= run["rect"].y0 - pr["rect"].y1 < pr["size"] * 0.8:
-                    pr["text"] += " " + run["text"]
-                    pr.setdefault("rects", [pymupdf.Rect(pr["rect"])]).append(run["rect"])
-                    pr["rect"] |= run["rect"]
-                    continue
-            prev_single = runs[0] if len(runs) == 1 else None
+            if not runs:
+                continue
+            marked = len(runs) == 2 and MARKER.fullmatch(runs[0]["text"])
+            main = runs[-1] if len(runs) == 1 or marked else None
+            if main and not marked and prev and not rotate and continues(prev, main):
+                prev["text"] += " " + main["text"]
+                prev["rects"].append(main["rect"])
+                prev["rect"] |= main["rect"]
+                prev.update(last=main["text"], last_rect=main["rect"], lines=prev["lines"] + 1,
+                            bold_n=prev["bold_n"] + main["bold_n"], n=prev["n"] + main["n"])
+                prev["bold"] = prev["bold_n"] * 2 > prev["n"]
+                continue
+            for run in runs:
+                run.update(rects=[pymupdf.Rect(run["rect"])], last=run["text"], last_rect=pymupdf.Rect(run["rect"]),
+                           lines=1, all_bold=run["bold_n"] == run["n"])
+            prev = main if main and not rotate else None
             pieces.extend(runs)
     out = []
     for pc in pieces:
@@ -348,6 +484,7 @@ def get_blocks(page, name_cols=None):
             out.append(pc)
     cells = [c for c in cells if re.search(r"[^\W_]", c["text"])]
     W, H = page.rect.width, page.rect.height
+    right = max([o["rect"].x1 for o in out + cells], default=W - 30)
     for pc in out:
         r = pc["rect"]
         if pc["rotate"]:
@@ -355,13 +492,20 @@ def get_blocks(page, name_cols=None):
             continue
         limit = H - 20
         for o in out:  # nearest text below that overlaps horizontally
-            if o is not pc and o["rect"].y0 >= r.y1 - 1 and min(r.x1, o["rect"].x1) - max(r.x0, o["rect"].x0) > 0.3 * r.width:
+            if o is not pc and o["rect"].y0 >= r.y1 - 1 and min(r.x1, o["rect"].x1) - max(r.x0, o["rect"].x0) > 1:
                 limit = min(limit, o["rect"].y0 - 1)
         grow = max(r.height, pc["size"] * 1.5)
         up = pc["size"] * 0.35  # Bangla glyphs sit lower than Latin ones
-        pc["box"] = pymupdf.Rect(r.x0, r.y0 - up, r.x1 + 1, max(r.y1 + 2, min(r.y1 + grow, limit)))
+        x1 = r.x1 + 1
+        if pc.get("lines", 1) == 1:
+            beside = [o["rect"].x0 - 3 for o in out + cells
+                      if o is not pc and o["rect"].x0 >= r.x1 - 1 and o["rect"].y0 < r.y1 and o["rect"].y1 > r.y0]
+            x1 = max(x1, min(beside + [max(right, r.x1 + r.width * 0.5)] + [W - 15]))
+        pc["box"] = pymupdf.Rect(r.x0, r.y0 - up, x1, max(r.y1 + 2, min(r.y1 + grow, limit)))
         centered = abs((r.x0 + r.x1) / 2 - W / 2) < 4 and r.width < 0.7 * W and r.height < pc["size"] * 1.8
         pc["align"] = "center" if centered else "left"
+        if centered:
+            pc["box"].x0, pc["box"].x1 = min(r.x0, W - right), max(r.x1, right)
     return out + cells
 
 
@@ -404,17 +548,92 @@ def audit(source, out):
             raise CheckFailed(f"Second check: page {i} theke sonkhya hariye geche: {', '.join(list(lost)[:5])}")
 
 
+def design_agent(source, out, pages):
+    """Design checker. It renders the original and the result and compares everything that is
+    NOT text (pictures, colours, borders), then looks for text on top of text or outside the page."""
+    a = pymupdf.open(stream=source, filetype="pdf")
+    b = pymupdf.open(stream=out, filetype="pdf")
+    dpi, k = 60, 60 / 72
+    for i, (old, new, blocks) in enumerate(zip(a, b, pages), 1):
+        words = new.get_text("words")
+        # 1. nothing may stick out of the page
+        W, H = new.rect.width, new.rect.height
+        outside = [w for w in words if w[0] < -2 or w[2] > W + 2 or w[1] < -2 or w[3] > H + 2]
+        if len(outside) > 2:
+            raise CheckFailed(f"Design check: page {i} e lekha page er baire geche")
+        # 2. text on top of text (compared line by line, because Bangla words get split into pieces)
+        lines = [(n, pymupdf.Rect(ln["bbox"])) for n, blk in enumerate(new.get_text("dict")["blocks"])
+                 if blk.get("type") == 0 for ln in blk["lines"] if ln["spans"] and ln["dir"][0] > 0.99]
+        merged = []                          # pieces of one visual line (same block, same height) become one
+        for n, r in sorted(lines, key=lambda t: (t[0], t[1].y0, t[1].x0)):
+            if merged and merged[-1][0] == n and (min(merged[-1][1].y1, r.y1) - max(merged[-1][1].y0, r.y0)
+                                                  > 0.75 * min(merged[-1][1].height, r.height)):
+                merged[-1] = (n, merged[-1][1] | r)
+            else:
+                merged.append((n, pymupdf.Rect(r)))
+        lines = [(n, r) for n, r in merged if r.width > 8 and r.height > 3]   # tiny pieces are vowel signs
+        lines.sort(key=lambda t: t[1].y0)
+        clash = 0
+        for j, (n1, r1) in enumerate(lines):
+            for n2, r2 in lines[j + 1:]:
+                if r2.y0 > r1.y1:
+                    break
+                x = min(r1.x1, r2.x1) - max(r1.x0, r2.x0)
+                y = min(r1.y1, r2.y1) - max(r1.y0, r2.y0)
+                if x > 0 and y > 0 and x * y > 0.35 * min(r1.get_area(), r2.get_area()):
+                    clash += 1
+        if clash > 5:
+            raise CheckFailed(f"Design check: page {i} e lekha ekta arekta er upor pore geche")
+        # 3. everything that is not text must look the same
+        pa = old.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False)
+        pb = new.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False)
+        if (pa.width, pa.height) != (pb.width, pb.height):
+            raise CheckFailed(f"Design check: page {i} er size bodle geche")
+        w_, h_ = pa.width, pa.height
+        mask = [bytearray(w_) for _ in range(h_)]
+
+        def cover(r, pad=4):
+            x0, x1 = max(int((r.x0 - pad) * k), 0), min(int((r.x1 + pad) * k) + 1, w_)
+            for y in range(max(int((r.y0 - pad) * k), 0), min(int((r.y1 + pad) * k) + 1, h_)):
+                mask[y][x0:x1] = b"\x01" * max(x1 - x0, 0)
+
+        for blk in blocks:
+            for key in ("box", "rect"):
+                cover(pymupdf.Rect(blk[key]))
+            for r in blk.get("rects", []):
+                cover(pymupdf.Rect(r))
+        for w in words:
+            cover(pymupdf.Rect(w[:4]), 2)
+        for blk in old.get_text("dict")["blocks"]:
+            if blk.get("type") == 0:
+                cover(pymupdf.Rect(blk["bbox"]), 2)
+        sa, sb, diff, total = pa.samples, pb.samples, 0, 0
+        for y in range(h_):
+            row, o = mask[y], y * w_
+            for x in range(w_):
+                if not row[x]:
+                    total += 1
+                    if abs(sa[o + x] - sb[o + x]) > 48:
+                        diff += 1
+        if diff > 150 and diff > 0.02 * total:
+            raise CheckFailed(f"Design check: page {i} er chhobi/rong/dag bodle geche ({100 * diff // max(total, 1)}%)")
+
+
 def checker_selftest():
     """Checks the checkers: hand them broken results, both must refuse."""
     d = pymupdf.open()
     d.new_page().insert_text((50, 100), "keep the 25 spare disks in the rack")
     src = d.tobytes()
+    pic = pymupdf.open()
+    pic.new_page().draw_rect(pymupdf.Rect(100, 300, 400, 600), fill=(1, 0, 0), width=0)
+    painted = pic.tobytes()
     blank = pymupdf.open()
     blank.new_page()
     page = [[{"text": "x"}]]
     for name, check in (("page", lambda: verify(blank.tobytes(), 1, page, {"x": "বাংলা"}, [0], [0])),
                         ("english", lambda: audit(src, src)),
-                        ("number", lambda: audit(src, blank.tobytes()))):
+                        ("number", lambda: audit(src, blank.tobytes())),
+                        ("design", lambda: design_agent(painted, blank.tobytes(), [[]]))):
         try:
             check()
         except CheckFailed:
@@ -432,14 +651,25 @@ def translate_pdf(pdf_bytes, engines=None):
     links = [len(p.get_links()) for p in doc]
     images = [len(p.get_image_info()) for p in doc]
     every = [b for blocks in pages for b in blocks]
-    words = [b["text"] for b in every if not b.get("name") and re.search(r"[^\W\d_]", b["text"])]
+    def label(text):
+        m = re.match(r"^([A-Za-z][.)])(\s+|$)(.*)$", text, re.S)
+        return (m.group(1) + " ", m.group(3)) if m else ("", text)
+
+    words = [label(b["text"])[1] for b in every
+             if not b.get("name") and re.search(r"[^\W\d_]{2}", label(b["text"])[1])]
     mapping, used = translate_texts(words, engines)
+    _deadline.weak, _deadline.tested = [], 0
+    end = getattr(_deadline, "at", None)
+    if engines is None and mapping and not (end and time.time() > end - 10):
+        mapping, _deadline.weak, _deadline.tested = meaning_agent(
+            mapping, lambda xs: translate_plain(xs, "en"), alternatives_from_engines)
     for b in every:
         src = b["text"]
         if b.get("name"):
             mapping[src] = transliterate(src)
         else:
-            out_text = bn_digits(mapping.get(src, src))
+            head, rest = label(src)
+            out_text = head + bn_digits(mapping.get(rest, rest))
             if re.search(r"redundan", src, re.I):         # IT term the translators get wrong
                 out_text = out_text.replace("অপ্রয়োজনীয়", "রিডানড্যান্ট")
             mapping[src] = out_text
@@ -449,6 +679,14 @@ def translate_pdf(pdf_bytes, engines=None):
         if not blocks:
             continue
         old_links = page.get_links()
+        underlines = []
+        bars = [d["rect"] for d in page.get_drawings() if d["rect"].height <= 1.6 and d["rect"].width > 4]
+        for b in blocks:
+            for r in b.get("rects", [b["rect"]]):
+                mine = [u for u in bars if u.x0 >= r.x0 - 3 and u.x1 <= r.x1 + 6 and r.y1 - 4 <= u.y0 <= r.y1 + 2.5]
+                if mine and "cell" not in b:
+                    b["underline"] = True
+                    underlines += mine
         for b in blocks:
             for r in b.get("rects", [b["rect"]]):
                 # only the middle band of each line, so neighbouring lines are not touched
@@ -456,6 +694,11 @@ def translate_pdf(pdf_bytes, engines=None):
                 page.add_redact_annot(pymupdf.Rect(r.x0 + 0.5, r.y0 + cut, r.x1 - 0.5, r.y1 - cut), fill=False)
         # remove old text only, keep images and drawings
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+        if underlines:    # only drawings fully inside these small boxes are removed, not borders
+            for u in underlines:
+                page.add_redact_annot(pymupdf.Rect(u.x0 - 1, u.y0 - 1, u.x1 + 1, u.y1 + 1), fill=False)
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, text=1,
+                                  graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
         for b in blocks:
             r, g, bl = ((b["color"] >> 16) & 255, (b["color"] >> 8) & 255, b["color"] & 255)
             css = (
@@ -464,7 +707,8 @@ def translate_pdf(pdf_bytes, engines=None):
                 "@font-face{font-family:ns;src:url(NotoSans-Regular.ttf);}"
                 "@font-face{font-family:nsb;src:url(NotoSans-Bold.ttf);}"
                 f"*{{font-family:{'bnb' if b['bold'] else 'bn'};font-size:{b['size']:.1f}pt;"
-                f"color:rgb({r},{g},{bl});line-height:{1.0 if 'cell' in b else 1.2};margin:0;padding:0;text-align:{b['align']};}}"
+                f"color:rgb({r},{g},{bl});line-height:{1.0 if 'cell' in b else 1.2};margin:0;padding:0;text-align:{b['align']};"
+                f"text-decoration:{'underline' if b.get('underline') else 'none'};}}"
             )
             spare, _ = page.insert_htmlbox(
                 b["box"],
@@ -487,6 +731,7 @@ def translate_pdf(pdf_bytes, engines=None):
     doc.close()
     verify(out, n_pages, pages, mapping, links, images)   # never hand back a broken PDF
     audit(pdf_bytes, out)                                 # second, independent check
+    design_agent(pdf_bytes, out, pages)                   # third: pictures, colours, overlaps
     return out, used
 
 
@@ -506,7 +751,7 @@ def _probe(item):
 
 @app.route("/api/health")
 def health():
-    rep = {"version": "10.0"}
+    rep = {"version": "13.0"}
     missing = [f for f in FONT_FILES if not os.path.exists(os.path.join(FONT_DIR, f))]
     rep["fonts"] = {"ok": not missing, "missing": missing}
     try:  # offline self-test: render a Bangla page and verify it
@@ -547,5 +792,7 @@ def convert():
     resp = send_file(io.BytesIO(out), mimetype="application/pdf",
                      as_attachment=True, download_name="bangla.pdf")
     resp.headers["Cache-Control"] = "no-store"      # nothing is kept anywhere
+    resp.headers["X-Review"] = str(len(getattr(_deadline, "weak", [])))
+    resp.headers["X-Checked"] = str(getattr(_deadline, "tested", 0))
     resp.headers["X-Engine"] = "+".join(used) or "none"
     return resp
