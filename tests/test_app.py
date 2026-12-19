@@ -163,3 +163,85 @@ def test_number_only_text_is_converted_without_a_translator():
     d.new_page().insert_text((50, 100), "14/12/2026")
     out, used = app_mod.translate_pdf(d.tobytes(), engines=[("Bad", boom)])
     assert used == [] and "2026" not in pymupdf.open(stream=out)[0].get_text()
+
+
+def test_wrapped_list_item_is_one_paragraph_and_label_is_kept():
+    d = pymupdf.open()
+    p = d.new_page()
+    p.insert_text((50, 80), "B.  Generating the request")
+    p.insert_text((50, 120), "1.")
+    p.insert_text((100, 120), "Start the menu and then click on the")
+    p.insert_text((100, 134), "manager icon in the list.")
+    texts = [b["text"] for b in app_mod.get_blocks(d[0])]
+    assert "Start the menu and then click on the manager icon in the list." in texts
+    out, _ = app_mod.translate_pdf(d.tobytes(), engines=[("Fake", fake)])
+    assert "B." in pymupdf.open(stream=out)[0].get_text()
+
+
+def test_old_underline_is_removed_but_long_rule_stays():
+    d = pymupdf.open()
+    p = d.new_page()
+    p.insert_text((50, 100), "Installing the certificate", fontsize=12)
+    p.draw_rect(pymupdf.Rect(50, 102, 168, 102.8), fill=(0, 0, 0), width=0)
+    p.draw_rect(pymupdf.Rect(50, 200, 500, 200.8), fill=(0, 0, 0), width=0)
+    out, _ = app_mod.translate_pdf(d.tobytes(), engines=[("Fake", fake)])
+    ys = [round(x["rect"].y0) for x in pymupdf.open(stream=out)[0].get_drawings()]
+    assert 200 in ys and 102 not in ys
+
+
+def test_meaning_score_separates_same_and_different_meaning():
+    a = "The backup server must be tested every month"
+    assert app_mod.similarity(a, "Every month the backup servers must be tested") > 0.6
+    assert app_mod.similarity(a, "Printer paper is available in the stationery room") < 0.1
+    assert app_mod.similarity("Pay 500 taka", "Pay 900 taka") < 0.9
+
+
+def test_agent_replaces_a_wrong_translation_with_a_better_one():
+    src = "The backup server must be tested every single month without fail"
+    bad, good = "ভুল অনুবাদ এক", "ঠিক অনুবাদ দুই"
+    english = {bad: "The printer was bought for the office last week please", good: "Backup servers must be tested every month without fail"}
+    final, weak, n = app_mod.meaning_agent({src: bad}, lambda xs: {x: english.get(x, x) for x in xs},
+                                           lambda xs: {x: [good] for x in xs})
+    assert final[src] == good and weak == [] and n == 1
+
+
+def test_agent_refuses_when_nothing_matches():
+    src = "The backup server must be tested every single month without fail"
+    with pytest.raises(app_mod.CheckFailed, match="Meaning"):
+        app_mod.meaning_agent({src: "অন্য কিছু"}, lambda xs: {x: "Completely unrelated text about cooking rice" if x != src else x for x in xs},
+                              lambda xs: {x: [] for x in xs})
+
+
+def test_numbers_in_other_scripts_are_compared():
+    assert app_mod.numbers("٢٥ disks") == app_mod.numbers("25 disks")
+
+
+def test_non_english_source_is_translated_and_checked():
+    d = pymupdf.open()
+    d.new_page().insert_text((50, 100), "Les sauvegardes doivent etre testees chaque mois")
+    out, _ = app_mod.translate_pdf(d.tobytes(), engines=[("Fake", fake)])
+    assert app_mod.BN.search(pymupdf.open(stream=out)[0].get_text())
+    with pytest.raises(app_mod.CheckFailed):
+        app_mod.translate_pdf(d.tobytes(), engines=[("Same", lambda xs: {t: t for t in xs})])
+
+
+def test_design_agent_catches_lost_picture_and_overlapping_text():
+    pic = pymupdf.open()
+    pic.new_page().draw_rect(pymupdf.Rect(100, 300, 400, 600), fill=(1, 0, 0), width=0)
+    blank = pymupdf.open()
+    blank.new_page()
+    with pytest.raises(app_mod.CheckFailed, match="Design"):
+        app_mod.design_agent(pic.tobytes(), blank.tobytes(), [[]])
+    over = pymupdf.open()
+    pg = over.new_page()
+    for n in range(8):                      # eight rows, each written twice on the same spot
+        y = 60 + n * 40
+        pg.insert_textbox(pymupdf.Rect(50, y, 300, y + 20), f"first layer of row number {n}", fontsize=11)
+        pg.insert_textbox(pymupdf.Rect(52, y + 6, 300, y + 26), f"second layer on top {n}", fontsize=11)
+    with pytest.raises(app_mod.CheckFailed, match="Design"):
+        app_mod.design_agent(blank.tobytes(), over.tobytes(), [[]])
+
+
+def test_design_agent_accepts_a_normal_conversion():
+    out, _ = app_mod.translate_pdf(table_pdf(), engines=[("Fake", fake)])
+    app_mod.design_agent(table_pdf(), out, [[]])
