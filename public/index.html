@@ -30,9 +30,12 @@
   .nav button{flex:0;min-width:44px;padding:7px 14px}
   .nav input{width:70px;padding:7px;border:1px solid var(--line);border-radius:8px;text-align:center}
   .panes{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-  .pane{border-radius:10px;padding:8px;background:#f8f9fb;text-align:center;min-height:120px}
+  .pane{border-radius:10px;padding:8px;background:#f8f9fb;text-align:center;min-height:120px;min-width:0}
+  .scroll{overflow:auto;max-height:80vh;cursor:zoom-in}
+  .panes.solo{grid-template-columns:1fr}.panes.solo .pane:not(.big){display:none}.panes.solo .scroll{cursor:zoom-out}
+  .card.viewer.wide{max-width:96vw}
   .pane h4{margin:0 0 6px;color:var(--soft);font-size:.85rem}
-  canvas{max-width:100%;height:auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.15)}
+  canvas{height:auto;margin:0 auto;display:block;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.15)}
   .wait{color:#9ca3af;padding:40px 0}
   @media(max-width:700px){.panes{grid-template-columns:1fr}body{padding:12px 8px}.card{padding:18px}}
 </style>
@@ -41,7 +44,7 @@
 <div class="card">
   <h1>PDF থেকে বাংলা</h1>
   <div class="health" id="health">⏳ চেক হচ্ছে...</div>
-  <label class="drop" id="drop"><span id="fname">📄 PDF বেছে নিন বা এখানে ছাড়ুন</span><input type="file" id="file" accept="application/pdf,.pdf"></label>
+  <label class="drop" id="drop"><span id="fname">📄 যেকোনো ভাষার PDF বেছে নিন বা এখানে ছাড়ুন</span><input type="file" id="file" accept="application/pdf,.pdf"></label>
   <div class="row">
     <button id="go" type="button">বাংলা করুন</button>
     <button id="stop" type="button" class="sec" disabled>থামান</button>
@@ -58,10 +61,13 @@
     <input id="pg" type="number" min="1" value="1">
     <span id="of"></span>
     <button class="sec" id="next" type="button">▶</button>
+    <button class="sec" id="zout" type="button" title="ছোট করুন">➖</button>
+    <span id="zlevel">100%</span>
+    <button class="sec" id="zin" type="button" title="বড় করুন">➕</button>
   </div>
   <div class="panes">
-    <div class="pane"><h4>আসল</h4><canvas id="c1"></canvas></div>
-    <div class="pane"><h4>বাংলা</h4><div class="wait" id="w2">তৈরি হচ্ছে...</div><canvas id="c2" style="display:none"></canvas></div>
+    <div class="pane"><h4>আসল</h4><div class="scroll" id="s1"><canvas id="c1"></canvas></div></div>
+    <div class="pane"><h4>বাংলা</h4><div class="wait" id="w2">তৈরি হচ্ছে...</div><div class="scroll" id="s2"><canvas id="c2" style="display:none"></canvas></div></div>
   </div>
 </div>
 
@@ -76,6 +82,7 @@ const CHUNK = 3, PARALLEL = 3, MAX_BYTES = 4 * 1024 * 1024;
 let fileName = '', srcDoc, viewDoc, total = 0, done = {}, failed = [], engines = new Set();
 const ROUNDS = 3;
 let srcInfo = [];
+let reviewN = 0, checkedN = 0;
 let queue = [], stopFlag = false, running = 0, cur = 1, pagesDone = 0, token = 0, openEntry = null;
 
 const msg = (t, err) => { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; };
@@ -113,6 +120,7 @@ async function runJob(job) {
         try { m = (await res.json()).error || m; } catch (e) {}
         throw new Error(m);
       }
+      reviewN += +res.headers.get('X-Review') || 0; checkedN += +res.headers.get('X-Checked') || 0;
       (res.headers.get('X-Engine') || '').split('+').filter(Boolean).forEach(e => engines.add(e));
       done[job.a] = { a: job.a, b: job.b, bytes: new Uint8Array(await res.arrayBuffer()), doc: null };
       pagesDone += job.b - job.a;
@@ -161,7 +169,7 @@ async function pump() {
 
 async function pageInfo(doc, n) {
   const t = (await (await doc.getPage(n)).getTextContent()).items.map(i => i.str).join(' ');
-  return { words: (t.match(/\b[a-z]{2,}\b/g) || []).length, bangla: /[\u0980-\u09FF]/.test(t), text: t.trim().length };
+  return { words: (t.match(/\p{L}{2,}/gu) || []).length, bangla: /[\u0980-\u09FF]/.test(t), text: t.trim().length };
 }
 
 /* final check of the joined file: the link appears only if every page passes */
@@ -190,6 +198,8 @@ async function buildDownload() {
   $('result').appendChild(a);
   const images = srcInfo.map((x, i) => x.text ? 0 : i + 1).filter(Boolean);
   msg(`✅ ${total} পৃষ্ঠা চেক পাস করেছে` +
+      (checkedN ? ` • অর্থ মেলানো হয়েছে: ${checkedN} অংশ` : ' • অর্থ মেলানো যায়নি (সময় কম)') +
+      (reviewN ? ` • ⚠ ${reviewN} অংশের অর্থ নিশ্চিত নয়, নিজে দেখে নিন` : '') +
       (images.length ? ` • লেখা নেই (ছবি/ফাঁকা) এমন পৃষ্ঠা অনুবাদ হয়নি: ${images.slice(0, 20).join(', ')}` : ''));
 }
 
@@ -200,7 +210,7 @@ function reset() {
   if (openEntry && openEntry.doc) openEntry.doc.destroy();
   if (viewDoc) viewDoc.destroy();
   dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
-  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = 0;
+  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0;
   for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
   $('result').innerHTML = ''; $('viewer').style.display = 'none'; $('fill').style.width = '0';
   $('retry').style.display = $('clear').style.display = 'none'; msg('');
@@ -217,14 +227,17 @@ for (const t of ['dragover', 'dragleave', 'drop']) $('drop').addEventListener(t,
 async function drawPage(doc, n, canvas, width) {
   const page = await doc.getPage(n);
   const base = page.getViewport({ scale: 1 });
-  const vp = page.getViewport({ scale: Math.min(width / base.width, 1.6) });
-  canvas.width = vp.width; canvas.height = vp.height;
+  const css = width * zoom;                                   // size on screen
+  const sharp = Math.min(window.devicePixelRatio || 1, 2);
+  const vp = page.getViewport({ scale: Math.min(css / base.width * sharp, 6) });
+  canvas.width = vp.width; canvas.height = vp.height; canvas.style.width = css + 'px';
   await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
 }
 
 async function show(n) {
   n = Math.max(1, Math.min(total, n)); cur = n; $('pg').value = n;
-  const my = ++token, w = Math.max(($('viewer').clientWidth - 60) / 2, 280);
+  const solo = document.querySelector('.panes').classList.contains('solo');
+  const my = ++token, w = Math.max(($('viewer').clientWidth - 90) / (solo || innerWidth <= 700 ? 1 : 2), 240);
   await drawPage(viewDoc, n, $('c1'), w);
   const e = done[Object.keys(done).map(Number).find(a => a <= n - 1 && done[a].b >= n)];
   if (!e) { $('c2').style.display = 'none'; $('w2').style.display = ''; return; }
@@ -238,6 +251,29 @@ async function show(n) {
 $('prev').onclick = () => show(cur - 1);
 $('next').onclick = () => show(cur + 1);
 $('pg').onchange = () => show(parseInt($('pg').value) || 1);
+
+/* ---------- zoom: buttons for both pages, click a page to see it large ---------- */
+let zoom = 1;
+function setZoom(z) {
+  zoom = Math.max(0.5, Math.min(4, z));
+  $('zlevel').textContent = Math.round(zoom * 100) + '%';
+  if (viewDoc) show(cur);
+}
+$('zin').onclick = () => setZoom(zoom + 0.25);
+$('zout').onclick = () => setZoom(zoom - 0.25);
+for (const id of ['s1', 's2']) {
+  $(id).onclick = () => {
+    const panes = document.querySelector('.panes'), solo = !panes.classList.contains('solo');
+    document.querySelectorAll('.pane').forEach(p => p.classList.toggle('big', solo && p.contains($(id))));
+    panes.classList.toggle('solo', solo); $('viewer').classList.toggle('wide', solo);
+    if (viewDoc) show(cur);
+  };
+  $(id).onscroll = () => {                      // both pages move together
+    const other = $(id === 's1' ? 's2' : 's1');
+    if (Math.abs(other.scrollTop - $(id).scrollTop) > 1) other.scrollTop = $(id).scrollTop;
+    if (Math.abs(other.scrollLeft - $(id).scrollLeft) > 1) other.scrollLeft = $(id).scrollLeft;
+  };
+}
 
 /* ---------- live system check (calls /api/health on the deployed server) ---------- */
 async function checkHealth() {
