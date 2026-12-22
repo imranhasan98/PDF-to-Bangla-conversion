@@ -124,13 +124,35 @@
   #dlone:disabled{background:#e5e7eb;color:#9ca3af;box-shadow:none}
   #orig{color:var(--soft);font-size:.8rem}
   .nav{flex-wrap:wrap}
+  /* ---- v20: after "বাংলা করুন": viewer 2/3 on the left, controls 1/3 on the right ---- */
+  .layout{max-width:720px;margin:0 auto;transition:max-width .3s}
+  .layout .card{max-width:none;margin:0 0 16px}
+  .layout.working{max-width:1640px}
+  .layout.working .card.viewer{display:block}
+  .layout.working .ctl .tag,.layout.working .ctl .steps,.layout.working .ctl .chips{display:none}
+  .layout.working .ctl{padding:20px}
+  .layout.working .ctl .logo{font-size:1.45rem}.layout.working .ctl .logo i{width:38px;height:38px;font-size:1.1rem}
+  .layout.working .drop{padding:12px;font-size:.9rem}.layout.working .drop::before{display:none}
+  .layout.working .ptiles{max-height:130px}
+  .bigdl{margin-top:16px}
+  .bigdl:empty{display:none}
+  .bigdl a.dl{display:block;width:100%;padding:22px 16px;font-size:1.3rem;border-radius:16px;animation:pop .5s ease both;box-shadow:0 14px 34px rgba(22,163,74,.4)}
+  @keyframes pop{from{transform:scale(.94);opacity:0}to{transform:none;opacity:1}}
+  @media(min-width:901px){
+    .bigdl{position:sticky;bottom:12px;z-index:5}
+    .layout.working{display:grid;grid-template-columns:minmax(0,2fr) minmax(320px,1fr);gap:18px;align-items:start}
+    .layout.working .card.viewer{order:-1;margin:0;animation:rise .45s ease both}
+    .layout.working .ctl{margin:0;position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
+  }
+  @media(max-width:900px){.layout.working .card.viewer{margin-top:0}}
   .foot{text-align:center;color:#9ca3af;font-size:.78rem;margin:18px 0 4px}
   @media(max-width:700px){.card{padding:20px;border-radius:18px}.logo{font-size:1.6rem}}
   @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
-<div class="card">
+<div class="layout" id="layout">
+<div class="card ctl">
   <div class="hero">
     <div class="logo"><i>বা</i> Bangla PDF Converter</div>
     <p class="tag">যেকোনো ভাষার PDF, একই ডিজাইনে বাংলায়</p>
@@ -161,7 +183,6 @@
   <div id="msg"></div>
   <div class="grid" id="grid"></div>
   <div class="legend" id="legend">⬜ অপেক্ষায় • 🟦 চলছে • 🟩 শেষ (ক্লিক করলে দেখুন) • 🟨 নিজে থেকে আবার চেষ্টা হচ্ছে • 🟥 ব্যর্থ</div>
-  <div class="row" id="result"></div>
   <div class="foot">আপনার ফাইল সার্ভারে সংরক্ষণ হয় না</div>
 </div>
 <div class="card viewer" id="viewer">
@@ -179,6 +200,8 @@
     <div class="pane"><h4>আসল</h4><div class="scroll" id="s1"><canvas id="c1"></canvas></div></div>
     <div class="pane"><h4>বাংলা</h4><div class="wait" id="w2">তৈরি হচ্ছে...</div><div class="scroll" id="s2"><canvas id="c2" style="display:none"></canvas></div></div>
   </div>
+  <div class="bigdl" id="result"></div>
+</div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
@@ -441,7 +464,7 @@ function reset() {
   dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
   done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false; st = []; labels = []; drawGrid();
   for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
-  $('result').innerHTML = ''; $('viewer').style.display = 'none'; $('fill').style.width = '0';
+  $('result').innerHTML = ''; $('layout').classList.remove('working'); $('viewer').style.display = 'none'; $('fill').style.width = '0';
   $('retry').style.display = $('clear').style.display = 'none'; msg('');
 }
 const NAME = $('fname').textContent;
@@ -494,6 +517,7 @@ $('dlone').onclick = async () => {
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000);
   } catch (err) { msg('এই পৃষ্ঠা নামানো যায়নি: ' + err.message, true); }
 };
+let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (viewDoc && $('viewer').style.display === 'block') show(cur); }, 250); });
 $('prev').onclick = () => show(cur - 1);
 $('next').onclick = () => show(cur + 1);
 $('pg').onchange = () => show(parseInt($('pg').value) || 1);
@@ -569,7 +593,7 @@ $('go').onclick = async () => {
   $('go').disabled = true;
   for (let n = 1; n <= total; n++) srcInfo.push(await pageInfo(viewDoc, n));
   if (!srcInfo.some(x => x.text)) { $('go').disabled = false; return msg('এই PDF-এ কোনো লেখা নেই (স্ক্যান করা ছবি)। অনুবাদ করা যাবে না।', true); } $('of').textContent = '/ ' + total; $('pg').max = total;
-  $('viewer').style.display = 'block'; show(1);
+  $('layout').classList.add('working'); $('viewer').style.display = 'block'; show(1);
   $('mname').textContent = fileName; $('mpages').textContent = total + ' পৃষ্ঠা' + (labels.length ? ` (${allPages}টার মধ্যে বাছা)` : ''); $('mini').classList.add('on');
   drawMini();
   queue = []; st = Array(total).fill('wait'); drawGrid();
