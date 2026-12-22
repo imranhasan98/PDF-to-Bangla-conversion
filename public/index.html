@@ -3,7 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PDF to Bangla</title>
+<title>Bangla PDF Converter</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Cdefs%3E%3ClinearGradient id=%27g%27 x1=%270%27 y1=%270%27 x2=%271%27 y2=%271%27%3E%3Cstop offset=%270%27 stop-color=%27%235b4bdb%27/%3E%3Cstop offset=%271%27 stop-color=%27%23ec4899%27/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width=%2764%27 height=%2764%27 rx=%2716%27 fill=%27url(%23g)%27/%3E%3Ctext x=%2732%27 y=%2745%27 font-size=%2738%27 text-anchor=%27middle%27 fill=%27white%27 font-family=%27sans-serif%27 font-weight=%27700%27%3E%E0%A6%AC%E0%A6%BE%3C/text%3E%3C/svg%3E">
 <style>
   :root{--main:#4f46e5;--ink:#1f2937;--soft:#6b7280;--line:#e5e7eb}
   *{box-sizing:border-box}
@@ -96,6 +97,33 @@
   .mini.on{display:flex;animation:rise .4s ease both}
   .mini canvas{margin:0;width:64px;height:auto;flex:none;border-radius:4px;box-shadow:0 3px 10px rgba(31,41,55,.18)}
   .mini div{text-align:left}.mini b{display:block;word-break:break-all}.mini small{color:var(--soft)}
+  /* ---- v19: more polish, page picker, steps ---- */
+  body::before,body::after{content:"";position:fixed;z-index:-1;border-radius:50%;filter:blur(70px);opacity:.45;pointer-events:none}
+  body::before{width:380px;height:380px;background:#c7d2fe;left:-120px;top:30%;animation:drift 14s ease-in-out infinite alternate}
+  body::after{width:340px;height:340px;background:#fbcfe8;right:-100px;top:60%;animation:drift 17s ease-in-out infinite alternate-reverse}
+  @keyframes drift{to{transform:translate(60px,-50px)}}
+  .logo{font-size:2.1rem}
+  .logo i{width:50px;height:50px;font-size:1.5rem;animation:bob 3.5s ease-in-out infinite}
+  @keyframes bob{50%{transform:translateY(-4px) rotate(-4deg)}}
+  .logo small{display:block}
+  .steps{display:flex;justify-content:center;gap:6px;margin:16px 0 6px;flex-wrap:wrap}
+  .steps div{display:flex;align-items:center;gap:7px;font-size:.8rem;color:var(--soft);font-weight:600}
+  .steps b{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:linear-gradient(135deg,var(--main),var(--main2));color:#fff;font-size:.75rem}
+  .steps div+div::before{content:"";width:26px;height:2px;background:#dfe3fb;border-radius:2px;margin-right:4px}
+  .pick{display:none;margin-top:16px;padding:14px;border-radius:16px;background:linear-gradient(135deg,#fafbff,#fdf7ff);border:1px solid #e6e9fb}
+  .pick.on{display:block;animation:rise .4s ease both}
+  .pick h3{margin:0 0 10px;font-size:.95rem}
+  .pick .tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .pick input[type=text]{flex:1;min-width:160px;padding:9px 12px;border:1px solid var(--line);border-radius:10px;font:inherit;font-size:.9rem}
+  .pick button{flex:none;min-width:0;padding:8px 14px;font-size:.85rem}
+  .ptiles{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px;max-height:190px;overflow:auto;padding:2px}
+  .ptile{min-width:36px;padding:6px 4px;border-radius:8px;text-align:center;font-size:.78rem;font-weight:600;border:1px solid var(--line);background:#fff;color:#9ca3af;cursor:pointer;user-select:none;transition:.15s}
+  .ptile.on{background:linear-gradient(135deg,var(--main),var(--main2));color:#fff;border-color:transparent;box-shadow:0 4px 10px rgba(91,75,219,.25)}
+  .pcount{margin-top:8px;font-size:.82rem;color:var(--soft)}
+  #dlone{flex:none;min-width:0;padding:8px 14px;background:linear-gradient(135deg,var(--ok),var(--ok2));box-shadow:0 6px 14px rgba(22,163,74,.25);font-size:.88rem}
+  #dlone:disabled{background:#e5e7eb;color:#9ca3af;box-shadow:none}
+  #orig{color:var(--soft);font-size:.8rem}
+  .nav{flex-wrap:wrap}
   .foot{text-align:center;color:#9ca3af;font-size:.78rem;margin:18px 0 4px}
   @media(max-width:700px){.card{padding:20px;border-radius:18px}.logo{font-size:1.6rem}}
   @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -104,12 +132,23 @@
 <body>
 <div class="card">
   <div class="hero">
-    <div class="logo"><i>বা</i> PDF থেকে বাংলা</div>
+    <div class="logo"><i>বা</i> Bangla PDF Converter</div>
     <p class="tag">যেকোনো ভাষার PDF, একই ডিজাইনে বাংলায়</p>
+    <div class="steps"><div><b>১</b> PDF বাছুন</div><div><b>২</b> পৃষ্ঠা বাছুন</div><div><b>৩</b> বাংলা করুন</div><div><b>৪</b> ডাউনলোড</div></div>
     <div class="chips"><span>🌍 যেকোনো ভাষা</span><span>🎨 একই লেআউট</span><span>🤖 ৪ চেকার</span><span>🔒 কিছু জমা থাকে না</span></div>
   </div>
   <div class="health" id="health">⏳ চেক হচ্ছে...</div>
   <label class="drop" id="drop"><span id="fname">📄 যেকোনো ভাষার PDF বেছে নিন বা এখানে ছাড়ুন</span><input type="file" id="file" accept="application/pdf,.pdf"></label>
+  <div class="pick" id="pick">
+    <h3>📑 কোন কোন পৃষ্ঠা বাংলা করবেন? <small style="font-weight:400;color:var(--soft)">(শুধু বাছা পৃষ্ঠাগুলোই অনুবাদ হবে)</small></h3>
+    <div class="tools">
+      <input type="text" id="range" placeholder="যেমন: 1-3, 5, 8-10" inputmode="numeric" autocomplete="off">
+      <button type="button" class="sec" id="pall">সব</button>
+      <button type="button" class="sec" id="pnone">কিছু না</button>
+    </div>
+    <div class="ptiles" id="ptiles"></div>
+    <div class="pcount" id="pcount"></div>
+  </div>
   <div class="row">
     <button id="go" type="button">বাংলা করুন</button>
     <button id="stop" type="button" class="sec" disabled>থামান</button>
@@ -129,8 +168,9 @@
   <div class="nav">
     <button class="sec" id="prev" type="button">◀</button>
     <input id="pg" type="number" min="1" value="1">
-    <span id="of"></span>
+    <span id="of"></span><span id="orig"></span>
     <button class="sec" id="next" type="button">▶</button>
+    <button id="dlone" type="button" disabled title="এই বাংলা পৃষ্ঠাটা আলাদা PDF হিসেবে নামান">⬇ এই পৃষ্ঠা</button>
     <button class="sec" id="zout" type="button" title="ছোট করুন">➖</button>
     <span id="zlevel">100%</span>
     <button class="sec" id="zin" type="button" title="বড় করুন">➕</button>
@@ -152,13 +192,52 @@ const CHUNK = 3, PARALLEL = 3, MAX_BYTES = 4 * 1024 * 1024;
 let fileName = '', srcDoc, viewDoc, total = 0, done = {}, failed = [], engines = new Set();
 const ROUNDS = 6;   // failed pages are retried by themselves, no button needed
 let srcInfo = [];
-let st = [];
+let st = [], labels = [], allPages = 0, picked = new Set();
+function compress(set) {
+  const a = [...set].sort((x, y) => x - y), out = [];
+  for (let i = 0; i < a.length; i++) { let j = i; while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++; out.push(j > i ? `${a[i] + 1}-${a[j] + 1}` : `${a[i] + 1}`); i = j; }
+  return out.join(', ');
+}
+function parseRange(t, n) {
+  const set = new Set();
+  for (const part of t.replace(/[০-৯]/g, d => '০১২৩৪৫৬৭৮৯'.indexOf(d)).split(/[,\s]+/).filter(Boolean)) {
+    const m = part.match(/^(\d+)(?:-(\d+))?$/); if (!m) continue;
+    let a = +m[1], b = m[2] ? +m[2] : a; if (a > b) [a, b] = [b, a];
+    for (let k = Math.max(a, 1); k <= Math.min(b, n); k++) set.add(k - 1);
+  }
+  return set;
+}
+function drawPick(fromText) {
+  const box = $('ptiles');
+  if (box.childElementCount !== allPages) {
+    box.innerHTML = '';
+    for (let i = 0; i < allPages; i++) { const d = document.createElement('div'); d.className = 'ptile'; d.textContent = i + 1;
+      d.onclick = () => { picked.has(i) ? picked.delete(i) : picked.add(i); drawPick(); }; box.appendChild(d); }
+  }
+  for (let i = 0; i < allPages; i++) box.children[i].classList.toggle('on', picked.has(i));
+  if (!fromText) $('range').value = picked.size === allPages ? '' : compress(picked);
+  $('pcount').textContent = picked.size === allPages ? `সব ${allPages} পৃষ্ঠা বাছা আছে` : `${allPages} পৃষ্ঠার মধ্যে ${picked.size}টা বাছা হয়েছে`;
+}
+function clearPick() { allPages = 0; picked = new Set(); $('pick').classList.remove('on'); $('ptiles').innerHTML = ''; $('range').value = ''; }
+async function openPick(file) {
+  clearPick();
+  try {
+    const d = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    allPages = d.numPages; d.destroy();
+  } catch (e) { return; }
+  if (allPages < 2) return;
+  picked = new Set(Array.from({ length: allPages }, (_, i) => i));
+  $('pick').classList.add('on'); drawPick();
+}
+$('range').oninput = () => { picked = $('range').value.trim() ? parseRange($('range').value, allPages) : new Set(Array.from({ length: allPages }, (_, i) => i)); drawPick(true); };
+$('pall').onclick = () => { picked = new Set(Array.from({ length: allPages }, (_, i) => i)); drawPick(); };
+$('pnone').onclick = () => { picked = new Set(); drawPick(); $('range').focus(); };
 function setSt(a, b, v) { for (let p = a; p < b; p++) st[p] = v; drawGrid(); }
 function drawGrid() {
   const g = $('grid');
   if (g.childElementCount !== st.length) {
     g.innerHTML = '';
-    st.forEach((_, i) => { const d = document.createElement('div'); d.className = 'pgt'; d.textContent = i + 1;
+    st.forEach((_, i) => { const d = document.createElement('div'); d.className = 'pgt'; d.textContent = (labels[i] != null ? labels[i] : i) + 1;
       d.onclick = () => { if (st[i] === 'done') { cur = i + 1; show(cur); $('viewer').scrollIntoView({ behavior: 'smooth' }); } }; g.appendChild(d); });
   }
   st.forEach((v, i) => { const c = 'pgt ' + (v || ''); if (g.children[i].className !== c) g.children[i].className = c; });
@@ -360,14 +439,14 @@ function reset() {
   if (openEntry && openEntry.doc) openEntry.doc.destroy();
   if (viewDoc) viewDoc.destroy();
   dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
-  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false; st = []; drawGrid();
+  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false; st = []; labels = []; drawGrid();
   for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
   $('result').innerHTML = ''; $('viewer').style.display = 'none'; $('fill').style.width = '0';
   $('retry').style.display = $('clear').style.display = 'none'; msg('');
 }
 const NAME = $('fname').textContent;
-$('file').onchange = () => { reset(); $('fname').textContent = $('file').files[0] ? $('file').files[0].name : NAME; };
-$('clear').onclick = () => { reset(); $('file').value = ''; $('fname').textContent = NAME; };
+$('file').onchange = () => { reset(); const f = $('file').files[0]; $('fname').textContent = f ? f.name : NAME; if (f) openPick(f); else clearPick(); };
+$('clear').onclick = () => { reset(); clearPick(); $('file').value = ''; $('fname').textContent = NAME; };
 for (const t of ['dragover', 'dragleave', 'drop']) $('drop').addEventListener(t, e => {
   e.preventDefault(); $('drop').classList.toggle('over', t === 'dragover');
   if (t === 'drop' && !$('file').disabled && e.dataTransfer.files.length) { $('file').files = e.dataTransfer.files; $('file').onchange(); }
@@ -385,7 +464,8 @@ async function drawPage(doc, n, canvas, width) {
 }
 
 async function show(n) {
-  n = Math.max(1, Math.min(total, n)); cur = n; $('pg').value = n;
+  n = Math.max(1, Math.min(total, n)); cur = n; $('pg').value = n; $('dlone').disabled = true;
+  $('orig').textContent = labels.length ? ` (আসল পৃষ্ঠা ${labels[n - 1] + 1})` : '';
   const solo = document.querySelector('.panes').classList.contains('solo');
   const avail = Math.max($('viewer').clientWidth - 90, 240), mobile = innerWidth <= 700;
   const my = ++token;
@@ -399,8 +479,21 @@ async function show(n) {
   if (!e.doc) e.doc = await pdfjsLib.getDocument({ data: e.bytes.slice() }).promise;
   if (my !== token) return;
   await drawPage(e.doc, n - e.a, $('c2'), w);
-  $('c2').style.display = ''; $('w2').style.display = 'none';
+  $('c2').style.display = ''; $('w2').style.display = 'none'; $('dlone').disabled = false;
 }
+$('dlone').onclick = async () => {
+  const k = Object.keys(done).map(Number).find(a => a <= cur - 1 && done[a].b >= cur);
+  if (k === undefined) return;
+  const e = done[k];
+  try {
+    const src = await PDFDocument.load(e.bytes), d = await PDFDocument.create();
+    (await d.copyPages(src, [cur - 1 - e.a])).forEach(x => d.addPage(x));
+    const url = URL.createObjectURL(new Blob([await d.save()], { type: 'application/pdf' }));
+    const a = document.createElement('a'); a.href = url;
+    a.download = fileName.replace(/\.pdf$/i, '') + '_page' + ((labels.length ? labels[cur - 1] : cur - 1) + 1) + '_bangla.pdf';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (err) { msg('এই পৃষ্ঠা নামানো যায়নি: ' + err.message, true); }
+};
 $('prev').onclick = () => show(cur - 1);
 $('next').onclick = () => show(cur + 1);
 $('pg').onchange = () => show(parseInt($('pg').value) || 1);
@@ -456,19 +549,28 @@ checkHealth();
 $('go').onclick = async () => {
   const f = $('file').files[0];
   if (!f) return msg('আগে একটা PDF ফাইল বেছে নিন।', true);
+  const sel = allPages ? [...picked].sort((a, b) => a - b) : null;
+  if (sel && !sel.length) return msg('অন্তত একটা পৃষ্ঠা বেছে নিন।', true);
   reset(); fileName = f.name;
   msg('PDF পড়া হচ্ছে...');
   try {
     const buf = await f.arrayBuffer();
-    viewDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise;
-    srcDoc = await PDFDocument.load(buf, { ignoreEncryption: true });
+    const whole = await PDFDocument.load(buf, { ignoreEncryption: true });
+    if (sel && sel.length < whole.getPageCount()) {          // only the chosen pages are processed at all
+      const sub = await PDFDocument.create();
+      (await sub.copyPages(whole, sel)).forEach(x => sub.addPage(x));
+      const sb = await sub.save();
+      srcDoc = sub; viewDoc = await pdfjsLib.getDocument({ data: sb.slice() }).promise; labels = sel;
+    } else {
+      srcDoc = whole; viewDoc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise; labels = [];
+    }
   } catch (e) { return msg('PDF খোলা যায়নি (পাসওয়ার্ড দেওয়া বা নষ্ট ফাইল?): ' + e.message, true); }
   total = srcDoc.getPageCount(); cur = 1; srcInfo = [];
   $('go').disabled = true;
   for (let n = 1; n <= total; n++) srcInfo.push(await pageInfo(viewDoc, n));
   if (!srcInfo.some(x => x.text)) { $('go').disabled = false; return msg('এই PDF-এ কোনো লেখা নেই (স্ক্যান করা ছবি)। অনুবাদ করা যাবে না।', true); } $('of').textContent = '/ ' + total; $('pg').max = total;
   $('viewer').style.display = 'block'; show(1);
-  $('mname').textContent = fileName; $('mpages').textContent = total + ' পৃষ্ঠা'; $('mini').classList.add('on');
+  $('mname').textContent = fileName; $('mpages').textContent = total + ' পৃষ্ঠা' + (labels.length ? ` (${allPages}টার মধ্যে বাছা)` : ''); $('mini').classList.add('on');
   drawMini();
   queue = []; st = Array(total).fill('wait'); drawGrid();
   for (let a = 0; a < total; a += CHUNK) queue.push({ a, b: Math.min(a + CHUNK, total) });
