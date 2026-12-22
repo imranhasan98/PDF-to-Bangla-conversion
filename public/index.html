@@ -153,6 +153,30 @@
   .foot{text-align:center;color:#9ca3af;font-size:.78rem;margin:18px 0 4px}
   @media(max-width:700px){.card{padding:20px;border-radius:18px}.logo{font-size:1.6rem}}
   @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+  /* ---- v23: equal sections, responsive ---- */
+  body{padding:16px}
+  .panes:not(.solo){grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+  .pane{display:flex;flex-direction:column}
+  .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr))}
+  .row button{min-width:0;width:100%}
+  @media(min-width:901px){
+    .layout{align-items:stretch}
+    .layout .card.viewer,.layout .ctl{height:calc(100vh - 32px);min-height:560px;max-height:none;margin:0}
+    .layout .card.viewer{display:flex;flex-direction:column;padding:20px}
+    .layout .ctl{position:static;overflow:auto}
+    .layout .panes{flex:1;min-height:0;grid-template-rows:minmax(0,1fr)}
+    .layout .pane{min-height:0}
+    .layout .scroll,.layout .panes:not(.solo) .scroll{flex:1;min-height:0;max-height:none}
+    .bigdl{position:static}
+  }
+  @media(max-width:900px){.layout .card{width:100%}.scroll,.panes:not(.solo) .scroll{max-height:75vh}}
+  @media(max-width:600px){
+    body{padding:8px}.layout .card{padding:14px}
+    .panes:not(.solo){grid-template-columns:minmax(0,1fr)}
+    .panes:not(.solo) .pane:nth-child(1){width:auto;margin:0}
+    .pane{min-height:220px}
+    .nav{gap:6px}.nav input{width:56px}.nav button{min-width:38px;padding:7px 10px}
+  }
 </style>
 </head>
 <body>
@@ -513,10 +537,9 @@ async function show(n) {
   n = Math.max(1, Math.min(total, n)); cur = n; $('pg').value = n; $('dlone').disabled = true;
   $('orig').textContent = labels.length ? ` (আসল পৃষ্ঠা ${labels[n - 1] + 1})` : '';
   const solo = document.querySelector('.panes').classList.contains('solo');
-  const avail = Math.max($('viewer').clientWidth - 90, 240), mobile = innerWidth <= 700;
+  const fit = id => Math.max($(id).closest('.pane').clientWidth - 22, 120);   // each page fills its own box
   const my = ++token;
-  const w1 = solo ? avail : mobile ? avail * 0.7 : Math.max(avail * 0.29, 170);      // original: small, on the side
-  const w = solo ? avail : mobile ? avail : Math.max(avail * 0.69, 300);              // Bangla: main focus
+  const w1 = fit('s1'), w = fit('s2');
   await drawPage(viewDoc, n, $('c1'), w1);
   const e = done[Object.keys(done).map(Number).find(a => a <= n - 1 && done[a].b >= n)];
   if (!e) { $('c2').style.display = 'none'; $('w2').style.display = ''; return; }
