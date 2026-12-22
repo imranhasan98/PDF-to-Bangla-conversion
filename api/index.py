@@ -38,6 +38,8 @@ NAMES = dict(w.split(":") for w in (
     "abu:আবু sayed:সাঈদ nur:নূর alom:আলম enam:এনাম bdren:বিডিরেন sabbir:সাব্বির ashraful:আশরাফুল "
     "shafiq:শফিক musa:মুসা ismail:ইসমাইল").split())
 
+KNOWN_NAMES = frozenset(NAMES)        # the fixed list only; NAMES itself grows while running
+
 
 def bn_digits(text):
     parts = re.split(f"({KEEP})", text)
@@ -402,14 +404,21 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
     for table in page.find_tables().tables:
         areas.append(pymupdf.Rect(table.bbox))
         cells = [pymupdf.Rect(c) for c in table.cells if c]
-        for c in cells:                      # remember name columns (also for later pages)
-            head = page.get_textbox(c).strip()
-            if NAME_HEADER.match(head):
-                name_cols.append((c.x0, c.x1))
-        for cell in cells:
-            mine = [sp for sp in spans if pymupdf.Point((sp["bbox"][0] + sp["bbox"][2]) / 2,
-                                                      (sp["bbox"][1] + sp["bbox"][3]) / 2) in cell]
-            is_header = NAME_HEADER.match(page.get_textbox(cell).strip())
+        # get_textbox() per cell rereads the whole page (over a minute on big tables), so use the spans
+        inside = [(c, [sp for sp in spans if pymupdf.Point((sp["bbox"][0] + sp["bbox"][2]) / 2,
+                                                        (sp["bbox"][1] + sp["bbox"][3]) / 2) in c]) for c in cells]
+        heads = [" ".join(" ".join(sp["text"] for sp in mine).split()) for _, mine in inside]
+        for (c, _), head in zip(inside, heads):      # remember name columns (also for later pages)
+            if not NAME_HEADER.match(head):
+                continue
+            # "Name" also heads lists of disks, pools and settings: it means people only if a known name is in it
+            if head.lower() == "name" and not any(
+                    KNOWN_NAMES & set(re.findall(r"[a-z]+", other.lower()))
+                    for (o, _), other in zip(inside, heads) if abs(o.x0 - c.x0) < 3 and abs(o.x1 - c.x1) < 3):
+                continue
+            name_cols.append((c.x0, c.x1))
+        for (cell, mine), head in zip(inside, heads):
+            is_header = NAME_HEADER.match(head)
             if not mine:
                 continue
             is_name = not is_header and any(abs(cell.x0 - a) < 3 and abs(cell.x1 - b) < 3 for a, b in name_cols)
@@ -443,7 +452,7 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
         cell, r = pc["cell"], pc["rect"]
         below = [o["rect"].y0 for o in pieces[i + 1:] if o["cell"] == cell]
         first = not any(o["cell"] == cell for o in pieces[:i])   # the first one may start at the cell top
-        up, down = pc["size"] * 0.55, pc["size"] * 0.1   # Bangla line boxes are taller than the glyphs
+        up, down = pc["size"] * 0.2, 0   # stay inside the cell, or letters cross the border lines
         pc["box"] = pymupdf.Rect(r.x0, cell.y0 - up if first else r.y0 - 1, cell.x1 - 1,
                                  below[0] if below else cell.y1 + down)
     return pieces, areas
@@ -513,6 +522,8 @@ def get_blocks(page, name_cols=None):
             out.append(pc)
     cells = [c for c in cells if re.search(r"[^\W_]", c["text"])]
     W, H = page.rect.width, page.rect.height
+    rules = [d["rect"] for d in page.get_drawings() if d["rect"].height <= 6 and d["rect"].width > 40]
+    blockers = rules + [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
     right = max([o["rect"].x1 for o in out + cells], default=W - 30)
     for pc in out:
         r = pc["rect"]
@@ -523,6 +534,9 @@ def get_blocks(page, name_cols=None):
         for o in out:  # nearest text below that overlaps horizontally
             if o is not pc and o["rect"].y0 >= r.y1 - 1 and min(r.x1, o["rect"].x1) - max(r.x0, o["rect"].x0) > 1:
                 limit = min(limit, o["rect"].y0 - 1)
+        for y in blockers:        # a ruled line or a picture below also ends the space
+            if y.y0 >= r.y1 - 2 and min(r.x1, y.x1) - max(r.x0, y.x0) > 1:
+                limit = min(limit, y.y0 - 0.5)
         for tb in tables:
             if tb.y0 >= r.y1 - 2 and min(r.x1, tb.x1) - max(r.x0, tb.x0) > 1:
                 limit = min(limit, tb.y0 - 0.5)
@@ -536,6 +550,12 @@ def get_blocks(page, name_cols=None):
         pc["box"] = pymupdf.Rect(r.x0, r.y0 - up, x1, max(r.y1 + 2, min(r.y1 + grow, limit)))
         centered = abs((r.x0 + r.x1) / 2 - W / 2) < 4 and r.width < 0.7 * W and r.height < pc["size"] * 1.8
         pc["align"] = "center" if centered else "left"
+        if pc["size"] >= 14 and pc.get("lines", 1) == 1:
+            under = [y.y0 for y in rules if r.y1 - pc["size"] * 0.35 <= y.y0 <= r.y1 + pc["size"] * 0.35
+                     and min(r.x1, y.x1) - max(r.x0, y.x0) > r.width * 0.5]
+            if under:
+                pc["box"].y1 = min(under) - 1
+                pc["box"].y0 = pc["box"].y1 - pc["size"] * 1.6
         if centered:
             pc["box"].x0, pc["box"].x1 = min(r.x0, W - right), max(r.x1, right)
     return out + cells
@@ -595,7 +615,9 @@ def design_agent(source, out, pages):
             raise CheckFailed(f"Design check: page {i} e lekha page er baire geche")
         # 2. text on top of text (compared line by line, because Bangla words get split into pieces)
         lines = [(n, pymupdf.Rect(ln["bbox"])) for n, blk in enumerate(new.get_text("dict")["blocks"])
-                 if blk.get("type") == 0 for ln in blk["lines"] if ln["spans"] and ln["dir"][0] > 0.99]
+                 if blk.get("type") == 0 for ln in blk["lines"] if ln["dir"][0] > 0.99
+                 # blanks and bullet signs have tall invisible boxes: they are not text that can collide
+                 and re.search(r"[^\W_]|[\u0980-\u09FF]", "".join(sp["text"] for sp in ln["spans"]))]
         merged = []                          # pieces of one visual line (same block, same height) become one
         for n, r in sorted(lines, key=lambda t: (t[0], t[1].y0, t[1].x0)):
             if merged and merged[-1][0] == n and (min(merged[-1][1].y1, r.y1) - max(merged[-1][1].y0, r.y0)
