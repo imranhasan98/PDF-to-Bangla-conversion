@@ -81,6 +81,14 @@ def numbers(text):
     return Counter(re.findall(r"\d+", text))
 
 
+def only_model_names(text):
+    """'TrioNAS LX U400HA' is a list of product names: it correctly stays in English."""
+    words = text.split()
+    return any(re.search(r"\d", w) for w in words) and all(
+        re.search(r"\d", w) or sum(c.isupper() for c in w) >= 2 and (len(w) <= 3 or any(c.islower() for c in w))
+        for w in words)
+
+
 def good_translation(src, out):
     """False if the sentence is still English or a number went missing."""
     if not out or not out.strip():
@@ -198,7 +206,7 @@ ENGINES = [
 
 def translate_texts(texts, engines=None):
     """Try each free translator in turn; whatever one cannot translate goes to the next."""
-    unique = [t for t in dict.fromkeys(texts) if not BN.search(t)]
+    unique = [t for t in dict.fromkeys(texts) if not BN.search(t) and not only_model_names(t)]
     result, used, errors = {}, [], {}
     eng = engines or ENGINES
     order = eng if engines else ENGINES[_best[0]:] + ENGINES[:_best[0]]
@@ -348,9 +356,14 @@ MARKER = re.compile(r"(\d{1,2}|[A-Za-z])[.)]?|[•▪●\-–\uf0b7]")
 LIST_START = re.compile(r"^(\d{1,2}[.)]|[A-Z][.)]|[•▪●\-–\uf0b7])\s")
 
 
+LABEL = re.compile(r"^[A-Z][A-Za-z ]{0,20}:(\s|$)")      # "Date: ...", "NFS : ..."
+
+
 def continues(prev, run):
     """Is this line the wrapped rest of the previous paragraph?"""
     size = prev["size"]
+    if LABEL.match(run["text"].replace(" :", ":")) and LABEL.match(prev["text"].replace(" :", ":")):
+        return False                          # "Name: value" lines stay on their own lines
     if abs(run["size"] - size) > 0.6 or "...." in prev["text"] + run["text"] or LIST_START.match(run["text"]):
         return False
     if not -size * 0.5 <= run["rect"].y0 - prev["last_rect"].y1 < size * 0.8:
@@ -394,6 +407,22 @@ def type3_bold_fonts(page):
     return {f for f, v in stat.items() if v[2] >= 3 and base_d and v[0] / max(v[1], 1) >= base_d * 1.3}
 
 
+def split_columns(cell, spans):
+    """A table without vertical lines can give one 'cell' that holds two columns. A wide gap that
+    is empty on every line is a column border, so the two sides stay where they were."""
+    groups, end = [], None
+    for sp in sorted(spans, key=lambda x: x["bbox"][0]):
+        if end is None or sp["bbox"][0] - end > sp["size"] * 2 and not MARKER.fullmatch(
+                "".join(x["text"] for x in groups[-1]).strip()):
+            groups.append([])
+        groups[-1].append(sp)
+        end = max(end or 0, sp["bbox"][2])
+    if len(groups) < 2:
+        return [(cell, spans)]
+    edges = [cell.x0] + [min(x["bbox"][0] for x in g) - 2 for g in groups[1:]] + [cell.x1]
+    return [(pymupdf.Rect(a, cell.y0, b, cell.y1), g) for a, b, g in zip(edges, edges[1:], groups)]
+
+
 def table_blocks(page, name_cols, bold_fonts=frozenset()):
     """One paragraph per table cell, so whole sentences reach the translator.
     Columns that hold people's names are left exactly as they are."""
@@ -407,6 +436,7 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
         # get_textbox() per cell rereads the whole page (over a minute on big tables), so use the spans
         inside = [(c, [sp for sp in spans if pymupdf.Point((sp["bbox"][0] + sp["bbox"][2]) / 2,
                                                         (sp["bbox"][1] + sp["bbox"][3]) / 2) in c]) for c in cells]
+        inside = [part for c, mine in inside for part in split_columns(c, mine)]
         heads = [" ".join(" ".join(sp["text"] for sp in mine).split()) for _, mine in inside]
         for (c, _), head in zip(inside, heads):      # remember name columns (also for later pages)
             if not NAME_HEADER.match(head):
@@ -593,7 +623,7 @@ def audit(source, out):
             for ln in blk.get("lines", []):
                 text = " ".join("".join(sp["text"] for sp in ln["spans"]).split())
                 if (ln["dir"][0] > 0.99 or abs(ln["dir"][1]) > 0.99) and \
-                        len(WORD.findall(re.sub(r"\S+@\S+|https?://\S+|www\.\S+", " ", text))) >= 4 and text in flat:
+                        len(WORD.findall(re.sub(r"\S+@\S+|https?://\S+|www\.\S+", " ", text))) >= 4 and text in flat and not only_model_names(text):
                     raise CheckFailed(f"Second check: page {i} e Ingreji theke geche: '{text[:60]}'")
         lost = numbers(old.get_text()) - numbers(new.get_text())
         if lost:
@@ -790,7 +820,9 @@ def render_stage(pdf_bytes, texts, ocr=None):
             for r in b.get("rects", [b["rect"]]):
                 mine = [u for u in bars if u.x0 >= r.x0 - 3 and u.x1 <= r.x1 + 6 and r.y1 - 4 <= u.y0 <= r.y1 + 2.5]
                 if mine and "cell" not in b and not b.get("ocr"):
-                    b["underline"] = True
+                    # a link underlines only a few words: do not underline the whole paragraph for it
+                    if sum(u.width for u in mine) >= r.width * 0.6:
+                        b["underline"] = True
                     underlines += mine
         for b in blocks:
             if b.get("ocr"):
