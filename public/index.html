@@ -239,7 +239,7 @@
 const { PDFDocument } = PDFLib;
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 const $ = id => document.getElementById(id);
-const CHUNK = 3, PARALLEL = 3, MAX_BYTES = 4 * 1024 * 1024;
+const CHUNK = 3, PARALLEL = 2, MAX_BYTES = 4 * 1024 * 1024;
 
 let fileName = '', srcDoc, viewDoc, total = 0, done = {}, failed = [], engines = new Set();
 let lim = PARALLEL, okStreak = 0;           // how many jobs may run at once: drops when the server says "too fast"
