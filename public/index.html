@@ -49,10 +49,65 @@
   .wait{color:#9ca3af;padding:40px 0}
   @media(max-width:700px){.panes{grid-template-columns:1fr}body{padding:12px 8px}.card{padding:18px}}
 </style>
+<style>
+  /* ---- v16 look: soft gradient, glass cards, gradient buttons ---- */
+  :root{--main:#5b4bdb;--main2:#8b5cf6;--ok:#16a34a;--ok2:#22c55e}
+  body{background:radial-gradient(1000px 500px at 15% -10%,#e0e7ff 0,transparent 60%),radial-gradient(900px 500px at 95% 0,#fce7f3 0,transparent 55%),#f6f7fc;background-attachment:fixed}
+  .card{background:rgba(255,255,255,.88);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.9);box-shadow:0 18px 50px rgba(79,70,229,.10),0 2px 6px rgba(31,41,55,.05);border-radius:22px;padding:30px;animation:rise .5s ease both}
+  @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+  .hero{text-align:center;margin-bottom:14px}
+  .logo{display:inline-flex;align-items:center;gap:10px;font-size:2rem;font-weight:800;letter-spacing:-.5px;background:linear-gradient(90deg,var(--main),var(--main2) 60%,#ec4899);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .logo i{font-style:normal;display:grid;place-items:center;width:44px;height:44px;border-radius:13px;background:linear-gradient(135deg,var(--main),var(--main2));color:#fff;font-size:1.3rem;-webkit-text-fill-color:#fff;box-shadow:0 8px 18px rgba(91,75,219,.35)}
+  .tag{margin:6px 0 0;color:var(--soft);font-size:.95rem}
+  .chips{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:14px 0 4px}
+  .chips span{font-size:.76rem;padding:4px 11px;border-radius:99px;background:#eef2ff;color:#4338ca;font-weight:600}
+  h1{display:none}
+  .health{border:1px solid rgba(0,0,0,.04)}
+  .health.good{box-shadow:0 0 0 3px rgba(34,197,94,.12)}
+  .drop{padding:44px 16px;border:2px dashed #b9c0fb;background:linear-gradient(135deg,#f8f9ff,#faf5ff);border-radius:18px;transition:.2s;font-size:1.02rem}
+  .drop::before{content:"⬆";display:block;margin:0 auto 10px;width:52px;height:52px;line-height:52px;border-radius:50%;background:#fff;box-shadow:0 6px 16px rgba(91,75,219,.18);font-size:1.4rem}
+  .drop:hover,.drop.over{transform:translateY(-2px);box-shadow:0 12px 26px rgba(91,75,219,.16);border-color:var(--main2)}
+  button,a.dl{border-radius:13px;transition:transform .15s,box-shadow .15s,filter .15s;background:linear-gradient(135deg,var(--main),var(--main2));box-shadow:0 8px 18px rgba(91,75,219,.28)}
+  button:hover:not(:disabled),a.dl:hover{transform:translateY(-2px);filter:brightness(1.05)}
+  button:active:not(:disabled){transform:none}
+  button.sec{background:#fff;color:var(--ink);border:1px solid var(--line);box-shadow:none}
+  a.dl{background:linear-gradient(135deg,var(--ok),var(--ok2));box-shadow:0 8px 18px rgba(22,163,74,.3);padding:15px;font-size:1.05rem}
+  .bar{height:10px;border-radius:10px;background:#eceefb}
+  .bar>div{background:linear-gradient(90deg,var(--main),var(--main2),#ec4899);border-radius:10px;background-size:200% 100%;animation:flow 2.5s linear infinite}
+  @keyframes flow{to{background-position:200% 0}}
+  .grid{padding:12px;border-radius:14px;background:#fafbff;border:1px solid #eef0fb}
+  .pgt{border-radius:9px;font-weight:600;transition:.2s}
+  .pgt.done:hover{transform:translateY(-2px) scale(1.06);box-shadow:0 6px 12px rgba(22,163,74,.25)}
+  .pane{background:#fff;border:1px solid var(--line);border-radius:14px;box-shadow:0 6px 18px rgba(31,41,55,.05)}
+  .pane h4{font-weight:700;color:var(--main);letter-spacing:.3px}
+  canvas{border-radius:4px}
+  .nav button{border-radius:10px;min-width:42px;padding:8px 13px}
+  .nav input{border-radius:10px}
+  /* Bangla page = main focus (big, first); original = small, on the side */
+  .card.viewer{max-width:1240px}
+  .panes{grid-template-columns:minmax(0,2.4fr) minmax(0,1fr);align-items:start}
+  .panes:not(.solo) .pane:nth-child(2){order:-1;border:2px solid #c4b5fd;box-shadow:0 14px 36px rgba(91,75,219,.16)}
+  .panes:not(.solo) .pane:nth-child(1){opacity:.95}
+  .panes:not(.solo) .pane:nth-child(1) h4::after{content:" (পাশে, তুলনার জন্য)";font-weight:500;color:var(--soft)}
+  .panes:not(.solo) .pane:nth-child(2) h4::after{content:" ★ মূল পৃষ্ঠা";font-weight:600;color:var(--ok)}
+  .panes:not(.solo) .scroll{max-height:88vh}
+  @media(max-width:700px){.panes{grid-template-columns:1fr}.panes:not(.solo) .pane:nth-child(1){width:70%;margin:0 auto}}
+  .mini{display:none;align-items:center;gap:14px;margin-top:16px;padding:10px 14px;border-radius:14px;background:#fafbff;border:1px solid #eef0fb}
+  .mini.on{display:flex;animation:rise .4s ease both}
+  .mini canvas{margin:0;width:64px;height:auto;flex:none;border-radius:4px;box-shadow:0 3px 10px rgba(31,41,55,.18)}
+  .mini div{text-align:left}.mini b{display:block;word-break:break-all}.mini small{color:var(--soft)}
+  .foot{text-align:center;color:#9ca3af;font-size:.78rem;margin:18px 0 4px}
+  @media(max-width:700px){.card{padding:20px;border-radius:18px}.logo{font-size:1.6rem}}
+  @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
 </head>
 <body>
 <div class="card">
-  <h1>PDF থেকে বাংলা</h1>
+  <div class="hero">
+    <div class="logo"><i>বা</i> PDF থেকে বাংলা</div>
+    <p class="tag">যেকোনো ভাষার PDF, একই ডিজাইনে বাংলায়</p>
+    <div class="chips"><span>🌍 যেকোনো ভাষা</span><span>🎨 একই লেআউট</span><span>🤖 ৪ চেকার</span><span>🔒 কিছু জমা থাকে না</span></div>
+  </div>
   <div class="health" id="health">⏳ চেক হচ্ছে...</div>
   <label class="drop" id="drop"><span id="fname">📄 যেকোনো ভাষার PDF বেছে নিন বা এখানে ছাড়ুন</span><input type="file" id="file" accept="application/pdf,.pdf"></label>
   <div class="row">
@@ -62,11 +117,13 @@
     <button id="clear" type="button" class="sec" style="display:none">মুছে ফেলুন</button>
   </div>
   <label class="opt"><input type="checkbox" id="ocr" checked> ছবির ভেতরের ইংরেজি লেখাও বাংলা করুন <small>(একটু বেশি সময় লাগে)</small></label>
+  <div class="mini" id="mini"><canvas id="mc"></canvas><div><small>আসল ফাইল</small><b id="mname"></b><small id="mpages"></small></div></div>
   <div class="bar"><div id="fill"></div></div>
   <div id="msg"></div>
   <div class="grid" id="grid"></div>
   <div class="legend" id="legend">⬜ অপেক্ষায় • 🟦 চলছে • 🟩 শেষ (ক্লিক করলে দেখুন) • 🟨 নিজে থেকে আবার চেষ্টা হচ্ছে • 🟥 ব্যর্থ</div>
   <div class="row" id="result"></div>
+  <div class="foot">আপনার ফাইল সার্ভারে সংরক্ষণ হয় না</div>
 </div>
 <div class="card viewer" id="viewer">
   <div class="nav">
@@ -289,7 +346,16 @@ async function buildDownload() {
 
 /* ---------- nothing piles up: release the previous file ---------- */
 let dlUrl = '';
+async function drawMini() {
+  try {
+    const pg = await viewDoc.getPage(1), b = pg.getViewport({ scale: 1 });
+    const vp = pg.getViewport({ scale: 192 / b.width }), c = $('mc');
+    c.width = vp.width; c.height = vp.height;
+    await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+  } catch (e) {}
+}
 function reset() {
+  $('mini').classList.remove('on'); $('mc').width = $('mc').height = 0;
   if (dlUrl) URL.revokeObjectURL(dlUrl);
   if (openEntry && openEntry.doc) openEntry.doc.destroy();
   if (viewDoc) viewDoc.destroy();
@@ -321,8 +387,11 @@ async function drawPage(doc, n, canvas, width) {
 async function show(n) {
   n = Math.max(1, Math.min(total, n)); cur = n; $('pg').value = n;
   const solo = document.querySelector('.panes').classList.contains('solo');
-  const my = ++token, w = Math.max(($('viewer').clientWidth - 90) / (solo || innerWidth <= 700 ? 1 : 2), 240);
-  await drawPage(viewDoc, n, $('c1'), w);
+  const avail = Math.max($('viewer').clientWidth - 90, 240), mobile = innerWidth <= 700;
+  const my = ++token;
+  const w1 = solo ? avail : mobile ? avail * 0.7 : Math.max(avail * 0.29, 170);      // original: small, on the side
+  const w = solo ? avail : mobile ? avail : Math.max(avail * 0.69, 300);              // Bangla: main focus
+  await drawPage(viewDoc, n, $('c1'), w1);
   const e = done[Object.keys(done).map(Number).find(a => a <= n - 1 && done[a].b >= n)];
   if (!e) { $('c2').style.display = 'none'; $('w2').style.display = ''; return; }
   if (openEntry && openEntry !== e && openEntry.doc) { openEntry.doc.destroy(); openEntry.doc = null; }
@@ -399,6 +468,8 @@ $('go').onclick = async () => {
   for (let n = 1; n <= total; n++) srcInfo.push(await pageInfo(viewDoc, n));
   if (!srcInfo.some(x => x.text)) { $('go').disabled = false; return msg('এই PDF-এ কোনো লেখা নেই (স্ক্যান করা ছবি)। অনুবাদ করা যাবে না।', true); } $('of').textContent = '/ ' + total; $('pg').max = total;
   $('viewer').style.display = 'block'; show(1);
+  $('mname').textContent = fileName; $('mpages').textContent = total + ' পৃষ্ঠা'; $('mini').classList.add('on');
+  drawMini();
   queue = []; st = Array(total).fill('wait'); drawGrid();
   for (let a = 0; a < total; a += CHUNK) queue.push({ a, b: Math.min(a + CHUNK, total) });
   progress(); pump();
