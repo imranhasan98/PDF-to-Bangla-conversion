@@ -26,6 +26,15 @@
   #msg{margin-top:10px;font-size:.92rem;color:var(--soft);text-align:center}
   #msg.err{color:#b91c1c}
   .opt{display:block;margin:10px 0 0;font-size:.9rem;color:var(--soft)}
+  .grid{display:none;flex-wrap:wrap;gap:5px;margin-top:12px}
+  .grid.on{display:flex}
+  .pgt{min-width:34px;padding:6px 4px;border-radius:7px;font-size:.78rem;text-align:center;border:1px solid var(--line);color:#6b7280;background:#f3f4f6;user-select:none}
+  .pgt.work{background:#dbeafe;color:#1d4ed8;border-color:#93c5fd;animation:pulse 1.2s infinite}
+  .pgt.done{background:#dcfce7;color:#166534;border-color:#86efac;cursor:pointer}
+  .pgt.retry{background:#fef3c7;color:#92400e;border-color:#fcd34d;animation:pulse 1.2s infinite}
+  .pgt.fail{background:#fee2e2;color:#991b1b;border-color:#fca5a5}
+  .legend{display:none;font-size:.78rem;color:var(--soft);margin-top:6px}.legend.on{display:block}
+  @keyframes pulse{50%{opacity:.55}}
   .viewer{display:none}
   .nav{display:flex;gap:8px;align-items:center;justify-content:center;margin-bottom:12px}
   .nav button{flex:0;min-width:44px;padding:7px 14px}
@@ -55,6 +64,8 @@
   <label class="opt"><input type="checkbox" id="ocr" checked> ছবির ভেতরের ইংরেজি লেখাও বাংলা করুন <small>(একটু বেশি সময় লাগে)</small></label>
   <div class="bar"><div id="fill"></div></div>
   <div id="msg"></div>
+  <div class="grid" id="grid"></div>
+  <div class="legend" id="legend">⬜ অপেক্ষায় • 🟦 চলছে • 🟩 শেষ (ক্লিক করলে দেখুন) • 🟨 নিজে থেকে আবার চেষ্টা হচ্ছে • 🟥 ব্যর্থ</div>
   <div class="row" id="result"></div>
 </div>
 <div class="card viewer" id="viewer">
@@ -82,8 +93,20 @@ const $ = id => document.getElementById(id);
 const CHUNK = 3, PARALLEL = 3, MAX_BYTES = 4 * 1024 * 1024;
 
 let fileName = '', srcDoc, viewDoc, total = 0, done = {}, failed = [], engines = new Set();
-const ROUNDS = 3;
+const ROUNDS = 6;   // failed pages are retried by themselves, no button needed
 let srcInfo = [];
+let st = [];
+function setSt(a, b, v) { for (let p = a; p < b; p++) st[p] = v; drawGrid(); }
+function drawGrid() {
+  const g = $('grid');
+  if (g.childElementCount !== st.length) {
+    g.innerHTML = '';
+    st.forEach((_, i) => { const d = document.createElement('div'); d.className = 'pgt'; d.textContent = i + 1;
+      d.onclick = () => { if (st[i] === 'done') { cur = i + 1; show(cur); $('viewer').scrollIntoView({ behavior: 'smooth' }); } }; g.appendChild(d); });
+  }
+  st.forEach((v, i) => { const c = 'pgt ' + (v || ''); if (g.children[i].className !== c) g.children[i].className = c; });
+  g.classList.toggle('on', st.length > 0); $('legend').classList.toggle('on', st.length > 0);
+}
 let reviewN = 0, checkedN = 0, ocrFail = false;
 let queue = [], stopFlag = false, running = 0, cur = 1, pagesDone = 0, token = 0, openEntry = null;
 
@@ -168,7 +191,7 @@ async function runJob(job) {
     return;
   }
   let lastErr = '', ocr = null;
-  for (let t = 0; t < 3 && !stopFlag; t++) {
+  for (let t = 0; t < 2 && !stopFlag; t++) {
     try {
       if ($('ocr').checked && ocr === null) {       // text inside pictures (best effort)
         try { ocr = await readPictures(bytes, await (await post('/api/images', bytes)).json()); }
@@ -182,19 +205,19 @@ async function runJob(job) {
       // step 2: build the PDF + page / second / design checkers (own time budget)
       const res = await post('/api/render', bytes, { ...extra, texts: JSON.stringify(r1.texts) });
       done[job.a] = { a: job.a, b: job.b, bytes: new Uint8Array(await res.arrayBuffer()), doc: null };
-      pagesDone += job.b - job.a;
+      pagesDone += job.b - job.a; setSt(job.a, job.b, 'done');
       if (cur >= job.a + 1 && cur <= job.b) show(cur);
       return;
-    } catch (e) { lastErr = e.message; await sleep(1500 * (t + 1)); }
+    } catch (e) { lastErr = e.message; await sleep(1500); }
   }
-  if (!stopFlag) failed.push({ a: job.a, b: job.b, err: lastErr });
+  if (!stopFlag) { failed.push({ a: job.a, b: job.b, err: lastErr }); setSt(job.a, job.b, 'fail'); }
 }
 
 async function worker() {
   while (queue.length && !stopFlag) {
     const job = queue.shift();
-    running++;
-    try { await runJob(job); } catch (e) { failed.push({ a: job.a, b: job.b, err: e.message }); }
+    running++; setSt(job.a, job.b, 'work');
+    try { await runJob(job); } catch (e) { failed.push({ a: job.a, b: job.b, err: e.message }); setSt(job.a, job.b, 'fail'); }
     running--;
     progress();
   }
@@ -207,8 +230,9 @@ async function pump() {
   for (let round = 1; round <= ROUNDS && !stopFlag; round++) {
     await Promise.all(Array.from({ length: PARALLEL }, worker));
     if (!failed.length || stopFlag || round === ROUNDS) break;
-    msg(`ভুল পাওয়া গেছে, নিজে থেকে ঠিক করার চেষ্টা হচ্ছে (${round}/${ROUNDS - 1})...`);
-    await sleep(5000 * round);
+    msg(`${failed.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, নিজে থেকে আবার চেষ্টা হচ্ছে (${round}/${ROUNDS - 1})। কিছু করতে হবে না...`);
+    for (const f of failed) setSt(f.a, f.b, 'retry');
+    await sleep(Math.min(3000 * round, 15000));
     for (const f of failed) for (let p = f.a; p < f.b; p++) queue.push({ a: p, b: p + 1 });  // one page at a time
     failed = [];
   }
@@ -270,7 +294,7 @@ function reset() {
   if (openEntry && openEntry.doc) openEntry.doc.destroy();
   if (viewDoc) viewDoc.destroy();
   dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
-  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false;
+  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false; st = []; drawGrid();
   for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
   $('result').innerHTML = ''; $('viewer').style.display = 'none'; $('fill').style.width = '0';
   $('retry').style.display = $('clear').style.display = 'none'; msg('');
@@ -375,7 +399,7 @@ $('go').onclick = async () => {
   for (let n = 1; n <= total; n++) srcInfo.push(await pageInfo(viewDoc, n));
   if (!srcInfo.some(x => x.text)) { $('go').disabled = false; return msg('এই PDF-এ কোনো লেখা নেই (স্ক্যান করা ছবি)। অনুবাদ করা যাবে না।', true); } $('of').textContent = '/ ' + total; $('pg').max = total;
   $('viewer').style.display = 'block'; show(1);
-  queue = [];
+  queue = []; st = Array(total).fill('wait'); drawGrid();
   for (let a = 0; a < total; a += CHUNK) queue.push({ a, b: Math.min(a + CHUNK, total) });
   progress(); pump();
 };
