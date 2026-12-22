@@ -239,13 +239,15 @@
 const { PDFDocument } = PDFLib;
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 const $ = id => document.getElementById(id);
-const CHUNK = 3, PARALLEL = 2, MAX_BYTES = 4 * 1024 * 1024;
+const CHUNK = 1, PARALLEL = 24, MAX_BYTES = 4 * 1024 * 1024;
 
 let fileName = '', srcDoc, viewDoc, total = 0, done = {}, failed = [], engines = new Set();
 let lim = PARALLEL, okStreak = 0;           // how many jobs may run at once: drops when the server says "too fast"
 function slowDown() { okStreak = 0; lim = Math.max(1, lim - 1); }
 function speedUp() { if (++okStreak >= 4 && lim < PARALLEL) { lim++; okStreak = 0; } }
 let srcInfo = [];
+const dead = new Set();                     // limit over: never sent to again (until reload)
+let allDead = false;
 let st = [], labels = [], allPages = 0, picked = new Set();
 function compress(set) {
   const a = [...set].sort((x, y) => x - y), out = [];
@@ -326,6 +328,8 @@ function loadOcr() {
   return ocrLoad;
 }
 let ocrWorker = null;
+let ocrTurn = Promise.resolve();           // one OCR at a time: there is only one OCR worker
+function ocrQueued(fn) { const r = ocrTurn.then(fn); ocrTurn = r.catch(() => {}); return r; }
 async function readPictures(bytes, info) {
   // returns one list per page: [{text, bbox:[x0,y0,x1,y1] in PDF points}]
   const out = info.map(() => []);
@@ -365,7 +369,7 @@ async function post(url, bytes, extra) {
   const res = await fetch(url, { method: 'POST', body: fd });
   if (!res.ok) {
     let m = 'সার্ভার এরর ' + res.status;
-    try { m = (await res.json()).error || m; } catch (e) {}
+    try { const j = await res.json(); m = j.error || m; (j.dead || []).forEach(n => dead.add(n)); if (j.allDead) allDead = true; } catch (e) {}
     throw new Error(m);
   }
   return res;
@@ -382,13 +386,14 @@ async function runJob(job) {
     return;
   }
   let lastErr = '', ocr = null;
-  for (let t = 0; t < 2 && !stopFlag; t++) {
+  for (let t = 0; t < 2 && !stopFlag && !allDead; t++) {
     try {
       if ($('ocr').checked && ocr === null) {       // text inside pictures (best effort)
         try {
-          ocr = await Promise.race([
-            readPictures(bytes, await (await post('/api/images', bytes)).json()),
-            new Promise((_, no) => setTimeout(() => no(new Error('OCR সময় শেষ')), 45000))]);
+          const info = await (await post('/api/images', bytes)).json();
+          ocr = await ocrQueued(() => Promise.race([
+            readPictures(bytes, info),
+            new Promise((_, no) => setTimeout(() => no(new Error('OCR সময় শেষ')), 45000))]));
         } catch (e) {
           ocr = []; ocrFail = true;
           if (ocrWorker) { try { ocrWorker.terminate(); } catch (x) {} ocrWorker = null; }   // stuck: start fresh next time
@@ -396,7 +401,9 @@ async function runJob(job) {
       }
       const extra = { ocr: JSON.stringify(ocr || []) };
       // step 1: translate + meaning agent (own time budget)
-      const r1 = await (await post('/api/translate', bytes, extra)).json();
+      const r1 = await (await post('/api/translate', bytes, { ...extra, slot: job.a + t,
+        dead: JSON.stringify([...dead]), agent: total > 100 ? '0' : '1' })).json();
+      (r1.dead || []).forEach(n => dead.add(n));
       reviewN += r1.weak || 0; checkedN += r1.tested || 0;
       (r1.used || []).forEach(e => engines.add(e));
       // step 2: build the PDF + page / second / design checkers (own time budget)
@@ -411,7 +418,7 @@ async function runJob(job) {
 }
 
 async function worker(idx) {
-  while (queue.length && !stopFlag) {
+  while (queue.length && !stopFlag && !allDead) {
     if (idx >= lim) { await sleep(800); continue; }          // this lane is paused while the server is overloaded
     const job = queue.shift();
     if (!job) break;
@@ -424,7 +431,7 @@ async function worker(idx) {
 }
 
 async function pump() {
-  stopFlag = false;
+  stopFlag = false; allDead = false;
   $('go').disabled = true; $('file').disabled = true; $('stop').disabled = false; $('retry').style.display = 'none';
   $('result').innerHTML = ''; $('clear').disabled = true;
   lim = PARALLEL; okStreak = 0;
@@ -432,7 +439,7 @@ async function pump() {
   for (let round = 1; !stopFlag; round++) {
     const before = pagesDone;
     await Promise.all(Array.from({ length: PARALLEL }, (_, i) => worker(i)));
-    if (!failed.length || stopFlag) break;
+    if (!failed.length || stopFlag || allDead) break;
     stalled = pagesDone > before ? 0 : stalled + 1;
     if (stalled >= 5 || round >= 40) break;
     msg(`${failed.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, সার্ভার ধীরে চলছে। নিজে থেকে আবার চেষ্টা হচ্ছে (চেষ্টা ${round + 1})। কিছু করতে হবে না...`);
@@ -484,9 +491,10 @@ async function buildDownload() {
   a.className = 'dl'; a.href = url; a.download = fileName.replace(/\.pdf$/i, '') + '_bangla.pdf';
   a.textContent = 'বাংলা PDF ডাউনলোড করুন';
   $('result').appendChild(a);
+  a.click();                                // the whole file downloads by itself at the end
   const images = srcInfo.map((x, i) => x.text ? 0 : i + 1).filter(Boolean);
   msg(`✅ ${total} পৃষ্ঠা চেক পাস করেছে` +
-      (checkedN ? ` • অর্থ মেলানো হয়েছে: ${checkedN} অংশ` : ' • অর্থ মেলানোর মতো লম্বা বাক্য পাওয়া যায়নি') +
+      (checkedN ? ` • অর্থ মেলানো হয়েছে: ${checkedN} অংশ` : (total > 100 ? ' • বড় ফাইল, তাই গতির জন্য অর্থ মেলানো বন্ধ ছিল' : ' • অর্থ মেলানোর মতো লম্বা বাক্য পাওয়া যায়নি')) +
       (reviewN ? ` • ⚠ ${reviewN} অংশের অর্থ নিশ্চিত নয়, নিজে দেখে নিন` : '') +
       (ocrFail ? ' • ছবির লেখা পড়া যায়নি (ইন্টারনেট/OCR সমস্যা), শুধু সাধারণ লেখা অনুবাদ হয়েছে' : '') +
       (images.length ? ` • লেখা নেই (ছবি/ফাঁকা) এমন পৃষ্ঠা অনুবাদ হয়নি: ${images.slice(0, 20).join(', ')}` : ''));
