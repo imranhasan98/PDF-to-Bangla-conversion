@@ -134,6 +134,10 @@
   .layout.working .ctl .logo{font-size:1.45rem}.layout.working .ctl .logo i{width:38px;height:38px;font-size:1.1rem}
   .layout.working .drop{padding:12px;font-size:.9rem}.layout.working .drop::before{display:none}
   .layout.working .ptiles{max-height:130px}
+  .layout.working .pick{display:none}
+  .layout.working .grid{max-height:132px;overflow:auto}
+  .layout.working .mini{padding:8px 12px;margin-top:12px}
+  .layout.working .legend{font-size:.72rem}
   .bigdl{margin-top:16px}
   .bigdl:empty{display:none}
   .bigdl a.dl{display:block;width:100%;padding:22px 16px;font-size:1.3rem;border-radius:16px;animation:pop .5s ease both;box-shadow:0 14px 34px rgba(22,163,74,.4)}
@@ -177,7 +181,7 @@
     <button id="retry" type="button" class="sec" style="display:none">আবার চেষ্টা</button>
     <button id="clear" type="button" class="sec" style="display:none">মুছে ফেলুন</button>
   </div>
-  <label class="opt"><input type="checkbox" id="ocr" checked> ছবির ভেতরের ইংরেজি লেখাও বাংলা করুন <small>(একটু বেশি সময় লাগে)</small></label>
+  <label class="opt"><input type="checkbox" id="ocr" checked> ছবির ভেতরের ইংরেজি লেখাও বাংলা করুন <small id="ocrnote">(একটু বেশি সময় লাগে)</small></label>
   <div class="mini" id="mini"><canvas id="mc"></canvas><div><small>আসল ফাইল</small><b id="mname"></b><small id="mpages"></small></div></div>
   <div class="bar"><div id="fill"></div></div>
   <div id="msg"></div>
@@ -213,7 +217,9 @@ const $ = id => document.getElementById(id);
 const CHUNK = 3, PARALLEL = 3, MAX_BYTES = 4 * 1024 * 1024;
 
 let fileName = '', srcDoc, viewDoc, total = 0, done = {}, failed = [], engines = new Set();
-const ROUNDS = 6;   // failed pages are retried by themselves, no button needed
+let lim = PARALLEL, okStreak = 0;           // how many jobs may run at once: drops when the server says "too fast"
+function slowDown() { okStreak = 0; lim = Math.max(1, lim - 1); }
+function speedUp() { if (++okStreak >= 4 && lim < PARALLEL) { lim++; okStreak = 0; } }
 let srcInfo = [];
 let st = [], labels = [], allPages = 0, picked = new Set();
 function compress(set) {
@@ -251,6 +257,7 @@ async function openPick(file) {
   if (allPages < 2) return;
   picked = new Set(Array.from({ length: allPages }, (_, i) => i));
   $('pick').classList.add('on'); drawPick();
+  if (allPages > 40) { $('ocr').checked = false; $('ocrnote').textContent = ' (অনেক পৃষ্ঠা, তাই বন্ধ রাখা হয়েছে। চাইলে টিক দিন)'; } else $('ocrnote').textContent = '';
 }
 $('range').oninput = () => { picked = $('range').value.trim() ? parseRange($('range').value, allPages) : new Set(Array.from({ length: allPages }, (_, i) => i)); drawPick(true); };
 $('pall').onclick = () => { picked = new Set(Array.from({ length: allPages }, (_, i) => i)); drawPick(); };
@@ -353,8 +360,14 @@ async function runJob(job) {
   for (let t = 0; t < 2 && !stopFlag; t++) {
     try {
       if ($('ocr').checked && ocr === null) {       // text inside pictures (best effort)
-        try { ocr = await readPictures(bytes, await (await post('/api/images', bytes)).json()); }
-        catch (e) { ocr = []; ocrFail = true; }
+        try {
+          ocr = await Promise.race([
+            readPictures(bytes, await (await post('/api/images', bytes)).json()),
+            new Promise((_, no) => setTimeout(() => no(new Error('OCR সময় শেষ')), 45000))]);
+        } catch (e) {
+          ocr = []; ocrFail = true;
+          if (ocrWorker) { try { ocrWorker.terminate(); } catch (x) {} ocrWorker = null; }   // stuck: start fresh next time
+        }
       }
       const extra = { ocr: JSON.stringify(ocr || []) };
       // step 1: translate + meaning agent (own time budget)
@@ -364,21 +377,24 @@ async function runJob(job) {
       // step 2: build the PDF + page / second / design checkers (own time budget)
       const res = await post('/api/render', bytes, { ...extra, texts: JSON.stringify(r1.texts) });
       done[job.a] = { a: job.a, b: job.b, bytes: new Uint8Array(await res.arrayBuffer()), doc: null };
-      pagesDone += job.b - job.a; setSt(job.a, job.b, 'done');
+      pagesDone += job.b - job.a; setSt(job.a, job.b, 'done'); speedUp();
       if (cur >= job.a + 1 && cur <= job.b) show(cur);
       return;
-    } catch (e) { lastErr = e.message; await sleep(1500); }
+    } catch (e) { lastErr = e.message; slowDown(); await sleep(1500); }
   }
   if (!stopFlag) { failed.push({ a: job.a, b: job.b, err: lastErr }); setSt(job.a, job.b, 'fail'); }
 }
 
-async function worker() {
+async function worker(idx) {
   while (queue.length && !stopFlag) {
+    if (idx >= lim) { await sleep(800); continue; }          // this lane is paused while the server is overloaded
     const job = queue.shift();
+    if (!job) break;
     running++; setSt(job.a, job.b, 'work');
     try { await runJob(job); } catch (e) { failed.push({ a: job.a, b: job.b, err: e.message }); setSt(job.a, job.b, 'fail'); }
     running--;
     progress();
+    if (lim < PARALLEL) await sleep(1200);                    // go gently after trouble
   }
 }
 
@@ -386,12 +402,17 @@ async function pump() {
   stopFlag = false;
   $('go').disabled = true; $('file').disabled = true; $('stop').disabled = false; $('retry').style.display = 'none';
   $('result').innerHTML = '';
-  for (let round = 1; round <= ROUNDS && !stopFlag; round++) {
-    await Promise.all(Array.from({ length: PARALLEL }, worker));
-    if (!failed.length || stopFlag || round === ROUNDS) break;
-    msg(`${failed.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, নিজে থেকে আবার চেষ্টা হচ্ছে (${round}/${ROUNDS - 1})। কিছু করতে হবে না...`);
+  lim = PARALLEL; okStreak = 0;
+  let stalled = 0;                                          // rounds in a row without a single new page
+  for (let round = 1; !stopFlag; round++) {
+    const before = pagesDone;
+    await Promise.all(Array.from({ length: PARALLEL }, (_, i) => worker(i)));
+    if (!failed.length || stopFlag) break;
+    stalled = pagesDone > before ? 0 : stalled + 1;
+    if (stalled >= 5 || round >= 40) break;
+    msg(`${failed.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, সার্ভার ধীরে চলছে। নিজে থেকে আবার চেষ্টা হচ্ছে (চেষ্টা ${round + 1})। কিছু করতে হবে না...`);
     for (const f of failed) setSt(f.a, f.b, 'retry');
-    await sleep(Math.min(3000 * round, 15000));
+    await sleep(Math.min(3000 * (stalled + 1), 30000));
     for (const f of failed) for (let p = f.a; p < f.b; p++) queue.push({ a: p, b: p + 1 });  // one page at a time
     failed = [];
   }
