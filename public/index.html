@@ -82,6 +82,7 @@
   .pane{background:#fff;border:1px solid var(--line);border-radius:14px;box-shadow:0 6px 18px rgba(31,41,55,.05)}
   .pane h4{font-weight:700;color:var(--main);letter-spacing:.3px}
   canvas{border-radius:4px}
+  #c1:not([width]),#c1[width="0"],#mc[width="0"]{visibility:hidden}
   .nav button{border-radius:10px;min-width:42px;padding:8px 13px}
   .nav input{border-radius:10px}
   /* Bangla page = main focus (big, first); original = small, on the side */
@@ -125,30 +126,30 @@
   #orig{color:var(--soft);font-size:.8rem}
   .nav{flex-wrap:wrap}
   /* ---- v20: after "বাংলা করুন": viewer 2/3 on the left, controls 1/3 on the right ---- */
-  .layout{max-width:720px;margin:0 auto;transition:max-width .3s}
+  .layout{max-width:1640px;margin:0 auto}
   .layout .card{max-width:none;margin:0 0 16px}
-  .layout.working{max-width:1640px}
-  .layout.working .card.viewer{display:block}
-  .layout.working .ctl .tag,.layout.working .ctl .steps,.layout.working .ctl .chips{display:none}
-  .layout.working .ctl{padding:20px}
-  .layout.working .ctl .logo{font-size:1.45rem}.layout.working .ctl .logo i{width:38px;height:38px;font-size:1.1rem}
-  .layout.working .drop{padding:12px;font-size:.9rem}.layout.working .drop::before{display:none}
-  .layout.working .ptiles{max-height:130px}
+  .layout .card.viewer{display:block}
+  .layout .ctl .tag,.layout .ctl .steps,.layout .ctl .chips{display:none}
+  .layout .ctl{padding:20px}
+  .layout .ctl .logo{font-size:1.45rem}.layout .ctl .logo i{width:38px;height:38px;font-size:1.1rem}
+  .layout .drop{padding:12px;font-size:.9rem}.layout .drop::before{display:none}
+  .layout .ptiles{max-height:130px}
   .layout.working .pick{display:none}
-  .layout.working .grid{max-height:132px;overflow:auto}
-  .layout.working .mini{padding:8px 12px;margin-top:12px}
-  .layout.working .legend{font-size:.72rem}
+  .layout .grid{max-height:132px;overflow:auto}
+  .layout .mini{padding:8px 12px;margin-top:12px}
+  .layout .legend{font-size:.72rem}
   .bigdl{margin-top:16px}
-  .bigdl:empty{display:none}
+  .bigdl:empty::before{content:"বাংলা PDF ডাউনলোড করুন";display:block;padding:22px 16px;font-size:1.3rem;font-weight:600;text-align:center;border-radius:16px;background:#e5e7eb;color:#6b7280}
+  @media(min-width:901px){.layout .pane{min-height:62vh}}
   .bigdl a.dl{display:block;width:100%;padding:22px 16px;font-size:1.3rem;border-radius:16px;animation:pop .5s ease both;box-shadow:0 14px 34px rgba(22,163,74,.4)}
   @keyframes pop{from{transform:scale(.94);opacity:0}to{transform:none;opacity:1}}
   @media(min-width:901px){
     .bigdl{position:sticky;bottom:12px;z-index:5}
-    .layout.working{display:grid;grid-template-columns:minmax(0,2fr) minmax(320px,1fr);gap:18px;align-items:start}
-    .layout.working .card.viewer{order:-1;margin:0;animation:rise .45s ease both}
-    .layout.working .ctl{margin:0;position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
+    .layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(320px,1fr);gap:18px;align-items:start}
+    .layout .card.viewer{order:-1;margin:0;animation:rise .45s ease both}
+    .layout .ctl{margin:0;position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
   }
-  @media(max-width:900px){.layout.working .card.viewer{margin-top:0}}
+  @media(max-width:900px){.layout .card.viewer{margin-top:0}}
   .foot{text-align:center;color:#9ca3af;font-size:.78rem;margin:18px 0 4px}
   @media(max-width:700px){.card{padding:20px;border-radius:18px}.logo{font-size:1.6rem}}
   @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -179,7 +180,7 @@
     <button id="go" type="button">বাংলা করুন</button>
     <button id="stop" type="button" class="sec" disabled>থামান</button>
     <button id="retry" type="button" class="sec" style="display:none">আবার চেষ্টা</button>
-    <button id="clear" type="button" class="sec" style="display:none">মুছে ফেলুন</button>
+    <button id="clear" type="button" class="sec">মুছে ফেলুন</button>
   </div>
   <label class="opt"><input type="checkbox" id="ocr" checked> ছবির ভেতরের ইংরেজি লেখাও বাংলা করুন <small id="ocrnote">(একটু বেশি সময় লাগে)</small></label>
   <div class="mini" id="mini"><canvas id="mc"></canvas><div><small>আসল ফাইল</small><b id="mname"></b><small id="mpages"></small></div></div>
@@ -202,7 +203,7 @@
   </div>
   <div class="panes">
     <div class="pane"><h4>আসল</h4><div class="scroll" id="s1"><canvas id="c1"></canvas></div></div>
-    <div class="pane"><h4>বাংলা</h4><div class="wait" id="w2">তৈরি হচ্ছে...</div><div class="scroll" id="s2"><canvas id="c2" style="display:none"></canvas></div></div>
+    <div class="pane"><h4>বাংলা</h4><div class="wait" id="w2">PDF বেছে নিয়ে "বাংলা করুন" চাপলে বাংলা পৃষ্ঠা এখানে দেখা যাবে</div><div class="scroll" id="s2"><canvas id="c2" style="display:none"></canvas></div></div>
   </div>
   <div class="bigdl" id="result"></div>
 </div>
@@ -401,7 +402,7 @@ async function worker(idx) {
 async function pump() {
   stopFlag = false;
   $('go').disabled = true; $('file').disabled = true; $('stop').disabled = false; $('retry').style.display = 'none';
-  $('result').innerHTML = '';
+  $('result').innerHTML = ''; $('clear').disabled = true;
   lim = PARALLEL; okStreak = 0;
   let stalled = 0;                                          // rounds in a row without a single new page
   for (let round = 1; !stopFlag; round++) {
@@ -427,7 +428,7 @@ async function pump() {
   }
   if (!ready && (failed.length || queue.length)) $('retry').style.display = '';
   $('stop').disabled = true; $('go').disabled = false; $('file').disabled = false;
-  $('clear').style.display = '';
+  $('clear').disabled = false;
 }
 
 async function pageInfo(doc, n) {
@@ -485,10 +486,10 @@ function reset() {
   dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
   done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false; st = []; labels = []; drawGrid();
   for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
-  $('result').innerHTML = ''; $('layout').classList.remove('working'); $('viewer').style.display = 'none'; $('fill').style.width = '0';
-  $('retry').style.display = $('clear').style.display = 'none'; msg('');
+  $('result').innerHTML = ''; $('layout').classList.remove('working'); $('w2').textContent = EMPTY; $('w2').style.display = ''; $('of').textContent = $('orig').textContent = ''; $('pg').value = 1; $('dlone').disabled = true; $('fill').style.width = '0';
+  $('retry').style.display = 'none'; msg('');
 }
-const NAME = $('fname').textContent;
+const NAME = $('fname').textContent, EMPTY = $('w2').textContent;
 $('file').onchange = () => { reset(); const f = $('file').files[0]; $('fname').textContent = f ? f.name : NAME; if (f) openPick(f); else clearPick(); };
 $('clear').onclick = () => { reset(); clearPick(); $('file').value = ''; $('fname').textContent = NAME; };
 for (const t of ['dragover', 'dragleave', 'drop']) $('drop').addEventListener(t, e => {
@@ -508,6 +509,7 @@ async function drawPage(doc, n, canvas, width) {
 }
 
 async function show(n) {
+  if (!viewDoc) return;
   n = Math.max(1, Math.min(total, n)); cur = n; $('pg').value = n; $('dlone').disabled = true;
   $('orig').textContent = labels.length ? ` (আসল পৃষ্ঠা ${labels[n - 1] + 1})` : '';
   const solo = document.querySelector('.panes').classList.contains('solo');
@@ -538,7 +540,7 @@ $('dlone').onclick = async () => {
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000);
   } catch (err) { msg('এই পৃষ্ঠা নামানো যায়নি: ' + err.message, true); }
 };
-let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (viewDoc && $('viewer').style.display === 'block') show(cur); }, 250); });
+let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (viewDoc) show(cur); }, 250); });
 $('prev').onclick = () => show(cur - 1);
 $('next').onclick = () => show(cur + 1);
 $('pg').onchange = () => show(parseInt($('pg').value) || 1);
@@ -614,7 +616,7 @@ $('go').onclick = async () => {
   $('go').disabled = true;
   for (let n = 1; n <= total; n++) srcInfo.push(await pageInfo(viewDoc, n));
   if (!srcInfo.some(x => x.text)) { $('go').disabled = false; return msg('এই PDF-এ কোনো লেখা নেই (স্ক্যান করা ছবি)। অনুবাদ করা যাবে না।', true); } $('of').textContent = '/ ' + total; $('pg').max = total;
-  $('layout').classList.add('working'); $('viewer').style.display = 'block'; show(1);
+  $('layout').classList.add('working'); $('w2').textContent = 'তৈরি হচ্ছে...'; show(1);
   $('mname').textContent = fileName; $('mpages').textContent = total + ' পৃষ্ঠা' + (labels.length ? ` (${allPages}টার মধ্যে বাছা)` : ''); $('mini').classList.add('on');
   drawMini();
   queue = []; st = Array(total).fill('wait'); drawGrid();
