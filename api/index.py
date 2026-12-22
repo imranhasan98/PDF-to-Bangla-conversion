@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import re
 import difflib
@@ -364,7 +365,34 @@ def continues(prev, run):
 NAME_HEADER = re.compile(r"^(technician|name|assigned( to)?|responsible( person)?)$", re.I)
 
 
-def table_blocks(page, name_cols):
+def type3_bold_fonts(page):
+    """PDFs made by some tools use unnamed Type3 fonts, so 'bold' is not written anywhere.
+    Measure how heavy each such font looks and call the heavy ones bold."""
+    spans = [sp for b in page.get_text("dict")["blocks"] if b.get("type") == 0 for ln in b["lines"]
+             for sp in ln["spans"] if sp["font"].startswith("Type3") and len(sp["text"].strip()) >= 2]
+    if len(spans) < 2:
+        return set()
+    pix = page.get_pixmap(dpi=100, colorspace=pymupdf.csGRAY, alpha=False)
+    k, W, H, data = 100 / 72, pix.width, pix.height, pix.samples
+    stat = {}
+    for sp in spans:
+        x0, x1 = max(int(sp["bbox"][0] * k), 0), min(int(sp["bbox"][2] * k) + 1, W)
+        y0, y1 = max(int(sp["bbox"][1] * k), 0), min(int(sp["bbox"][3] * k) + 1, H)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            continue
+        px = b"".join(data[y * W + x0:y * W + x1] for y in range(y0, y1))
+        bg = Counter(px).most_common(1)[0][0]
+        ink = sum(1 for v in px if abs(v - bg) > 64)
+        st = stat.setdefault(sp["font"], [0, 0, 0])
+        st[0] += ink; st[1] += len(px); st[2] += len(sp["text"].strip())
+    if not stat:
+        return set()
+    base = max(stat.values(), key=lambda v: v[2])
+    base_d = base[0] / max(base[1], 1)
+    return {f for f, v in stat.items() if v[2] >= 3 and base_d and v[0] / max(v[1], 1) >= base_d * 1.3}
+
+
+def table_blocks(page, name_cols, bold_fonts=frozenset()):
     """One paragraph per table cell, so whole sentences reach the translator.
     Columns that hold people's names are left exactly as they are."""
     pieces, areas = [], []
@@ -401,7 +429,7 @@ def table_blocks(page, name_cols):
                     para["last"].endswith((".", ":")) and para["end"] < cell.x0 + cell.width * 0.6))
                 if new:
                     first = ln[0]
-                    bold = sum(len(x["text"]) for x in ln if x["flags"] & 16 or "bold" in x["font"].lower())
+                    bold = sum(len(x["text"]) for x in ln if x["flags"] & 16 or "bold" in x["font"].lower() or x["font"] in bold_fonts)
                     para = {"text": text, "rect": rect, "rects": [rect], "size": first["size"],
                             "color": first["color"], "bold": bold * 2 > len(text), "rotate": 0,
                             "align": "left", "cell": cell, "name": is_name}
@@ -424,7 +452,8 @@ def table_blocks(page, name_cols):
 def get_blocks(page, name_cols=None):
     """Text pieces of a page. Table cells / columns on the same line are kept apart;
     only consecutive single-column lines are merged into one paragraph."""
-    cells, tables = table_blocks(page, [] if name_cols is None else name_cols)
+    bold_fonts = type3_bold_fonts(page)
+    cells, tables = table_blocks(page, [] if name_cols is None else name_cols, bold_fonts)
     pieces = []
     prev = None
     for blk in page.get_text("dict")["blocks"]:
@@ -442,7 +471,7 @@ def get_blocks(page, name_cols=None):
                 r = pymupdf.Rect(sp["bbox"])
                 if any((r.tl + r.br) / 2 in t for t in tables):
                     continue
-                bold = bool(sp["flags"] & 16) or "bold" in sp["font"].lower() or "black" in sp["font"].lower()
+                bold = bool(sp["flags"] & 16) or "bold" in sp["font"].lower() or "black" in sp["font"].lower() or sp["font"] in bold_fonts
                 n = len(sp["text"].strip())
                 last = runs[-1] if runs else None
                 label = last and last["bold_n"] == last["n"] and not bold and last["text"].rstrip().endswith(":")
@@ -494,6 +523,9 @@ def get_blocks(page, name_cols=None):
         for o in out:  # nearest text below that overlaps horizontally
             if o is not pc and o["rect"].y0 >= r.y1 - 1 and min(r.x1, o["rect"].x1) - max(r.x0, o["rect"].x0) > 1:
                 limit = min(limit, o["rect"].y0 - 1)
+        for tb in tables:
+            if tb.y0 >= r.y1 - 2 and min(r.x1, tb.x1) - max(r.x0, tb.x0) > 1:
+                limit = min(limit, tb.y0 - 0.5)
         grow = max(r.height, pc["size"] * 1.5)
         up = pc["size"] * 0.35  # Bangla glyphs sit lower than Latin ones
         x1 = r.x1 + 1
@@ -641,28 +673,79 @@ def checker_selftest():
         raise RuntimeError(f"checker '{name}' vul dhorte pare nai")
 
 
-def translate_pdf(pdf_bytes, engines=None):
+def label(text):
+    m = re.match(r"^([A-Za-z][.)])(\s+|$)(.*)$", text, re.S)
+    return (m.group(1) + " ", m.group(3)) if m else ("", text)
+
+
+def dominant_colour(pix, rect):
+    """Most common colour inside rect = the background behind picture text."""
+    x0, y0 = max(int(rect.x0), 0), max(int(rect.y0), 0)
+    x1, y1 = min(int(rect.x1) + 1, pix.width), min(int(rect.y1) + 1, pix.height)
+    cnt = Counter(tuple(pix.samples[(y * pix.width + x) * pix.n:(y * pix.width + x) * pix.n + 3])
+                  for y in range(y0, y1) for x in range(x0, x1))
+    return tuple(c / 255 for c in cnt.most_common(1)[0][0]) if cnt else (1, 1, 1)
+
+
+def image_rects(pdf_bytes):
+    """Where the pictures are, so the browser can read text out of them (OCR)."""
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    out = []
+    for pg in doc:
+        rs = []
+        for info in pg.get_image_info():
+            r = pymupdf.Rect(info["bbox"]) & pg.rect
+            if r.width > 60 and r.height > 30:
+                rs.append([round(v, 2) for v in (r.x0, r.y0, r.x1, r.y1)])
+        out.append({"w": pg.rect.width, "h": pg.rect.height, "rects": rs})
+    return out
+
+
+def prepare(pdf_bytes, ocr=None):
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     if doc.page_count > MAX_PAGES:
         raise ValueError(f"PDF-e {doc.page_count} page ache. Ekbare maximum {MAX_PAGES} page dewa jabe.")
-
     name_cols = []
     pages = [get_blocks(p, name_cols) for p in doc]
+    for i, items in enumerate(ocr or []):          # text read out of pictures by the browser
+        if i >= len(pages):
+            break
+        for it in items or []:
+            try:
+                r = pymupdf.Rect(it["bbox"]) & doc[i].rect
+                text = " ".join(str(it["text"]).split())
+            except Exception:
+                continue
+            if r.is_empty or len(WORD.findall(text)) < 1 or len(text) < 3:
+                continue
+            size = max(5.0, min(r.height * 0.78, 16))
+            pages[i].append({"text": text, "rect": r, "rects": [r], "size": size, "color": 0, "bold": False,
+                             "rotate": 0, "align": "left", "ocr": True,
+                             "box": pymupdf.Rect(r.x0, r.y0 - 1, min(r.x1 + r.width * 0.4, doc[i].rect.x1 - 4), r.y1 + 1)})
     links = [len(p.get_links()) for p in doc]
     images = [len(p.get_image_info()) for p in doc]
     every = [b for blocks in pages for b in blocks]
-    def label(text):
-        m = re.match(r"^([A-Za-z][.)])(\s+|$)(.*)$", text, re.S)
-        return (m.group(1) + " ", m.group(3)) if m else ("", text)
+    return doc, pages, links, images, every
 
+
+def translate_stage(pdf_bytes, engines=None, ocr=None, agent=True):
+    """Stage 1: find the texts, translate them, let the meaning agent check them."""
+    doc, pages, _, _, every = prepare(pdf_bytes, ocr)
+    doc.close()
     words = [label(b["text"])[1] for b in every
              if not b.get("name") and re.search(r"[^\W\d_]{2}", label(b["text"])[1])]
     mapping, used = translate_texts(words, engines)
-    _deadline.weak, _deadline.tested = [], 0
+    weak, tested = [], 0
     end = getattr(_deadline, "at", None)
-    if engines is None and mapping and not (end and time.time() > end - 10):
-        mapping, _deadline.weak, _deadline.tested = meaning_agent(
-            mapping, lambda xs: translate_plain(xs, "en"), alternatives_from_engines)
+    if engines is None and agent and mapping and not (end and time.time() > end - 8):
+        mapping, weak, tested = meaning_agent(mapping, lambda xs: translate_plain(xs, "en"), alternatives_from_engines)
+    return mapping, used, weak, tested
+
+
+def render_stage(pdf_bytes, texts, ocr=None):
+    """Stage 2: put the Bangla in place, then page, second and design checkers."""
+    doc, pages, links, images, every = prepare(pdf_bytes, ocr)
+    mapping = dict(texts)
     for b in every:
         src = b["text"]
         if b.get("name"):
@@ -674,20 +757,22 @@ def translate_pdf(pdf_bytes, engines=None):
                 out_text = out_text.replace("অপ্রয়োজনীয়", "রিডানড্যান্ট")
             mapping[src] = out_text
     archive = pymupdf.Archive(FONT_DIR)
-
     for page, blocks in zip(doc, pages):
         if not blocks:
             continue
         old_links = page.get_links()
+        pix = page.get_pixmap(dpi=72, alpha=False) if any(b.get("ocr") for b in blocks) else None
         underlines = []
         bars = [d["rect"] for d in page.get_drawings() if d["rect"].height <= 1.6 and d["rect"].width > 4]
         for b in blocks:
             for r in b.get("rects", [b["rect"]]):
                 mine = [u for u in bars if u.x0 >= r.x0 - 3 and u.x1 <= r.x1 + 6 and r.y1 - 4 <= u.y0 <= r.y1 + 2.5]
-                if mine and "cell" not in b:
+                if mine and "cell" not in b and not b.get("ocr"):
                     b["underline"] = True
                     underlines += mine
         for b in blocks:
+            if b.get("ocr"):
+                continue
             for r in b.get("rects", [b["rect"]]):
                 # only the middle band of each line, so neighbouring lines are not touched
                 cut = r.height * 0.25 if not b["rotate"] else 0.8
@@ -700,6 +785,10 @@ def translate_pdf(pdf_bytes, engines=None):
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, text=1,
                                   graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
         for b in blocks:
+            if b.get("ocr"):                      # picture text: cover the old words with the picture's own colour
+                bg = dominant_colour(pix, b["rect"])
+                page.draw_rect(b["rect"] + (-1, -1, 1, 1), color=None, fill=bg, overlay=True)
+                b["color"] = 0 if (0.3 * bg[0] + 0.59 * bg[1] + 0.11 * bg[2]) > 0.5 else 0xFFFFFF
             r, g, bl = ((b["color"] >> 16) & 255, (b["color"] >> 8) & 255, b["color"] & 255)
             css = (
                 "@font-face{font-family:bn;src:url(NotoSansBengali-Regular.ttf);}"
@@ -707,7 +796,7 @@ def translate_pdf(pdf_bytes, engines=None):
                 "@font-face{font-family:ns;src:url(NotoSans-Regular.ttf);}"
                 "@font-face{font-family:nsb;src:url(NotoSans-Bold.ttf);}"
                 f"*{{font-family:{'bnb' if b['bold'] else 'bn'};font-size:{b['size']:.1f}pt;"
-                f"color:rgb({r},{g},{bl});line-height:{1.0 if 'cell' in b else 1.2};margin:0;padding:0;text-align:{b['align']};"
+                f"color:rgb({r},{g},{bl});line-height:{1.1 if 'cell' in b else 1.2};margin:0;padding:0;text-align:{b['align']};"
                 f"text-decoration:{'underline' if b.get('underline') else 'none'};}}"
             )
             spare, _ = page.insert_htmlbox(
@@ -732,7 +821,12 @@ def translate_pdf(pdf_bytes, engines=None):
     verify(out, n_pages, pages, mapping, links, images)   # never hand back a broken PDF
     audit(pdf_bytes, out)                                 # second, independent check
     design_agent(pdf_bytes, out, pages)                   # third: pictures, colours, overlaps
-    return out, used
+    return out
+
+def translate_pdf(pdf_bytes, engines=None, ocr=None):
+    mapping, used, weak, tested = translate_stage(pdf_bytes, engines, ocr)
+    _deadline.weak, _deadline.tested = weak, tested
+    return render_stage(pdf_bytes, mapping, ocr), used
 
 
 FONT_FILES = ["NotoSansBengali-Regular.ttf", "NotoSansBengali-Bold.ttf", "NotoSans-Regular.ttf", "NotoSans-Bold.ttf"]
@@ -751,7 +845,7 @@ def _probe(item):
 
 @app.route("/api/health")
 def health():
-    rep = {"version": "13.0"}
+    rep = {"version": "14.0"}
     missing = [f for f in FONT_FILES if not os.path.exists(os.path.join(FONT_DIR, f))]
     rep["fonts"] = {"ok": not missing, "missing": missing}
     try:  # offline self-test: render a Bangla page and verify it
@@ -772,15 +866,20 @@ def health():
     return jsonify(rep), (200 if rep["ok"] else 503)
 
 
-@app.route("/api/convert", methods=["POST"])
-@app.route("/convert", methods=["POST"])
-def convert():
+def _json_field(name):
+    try:
+        return json.loads(request.form.get(name) or "null")
+    except Exception:
+        return None
+
+
+def _guard(work):
     f = request.files.get("pdf")
     if not f or not f.filename:
         return jsonify({"error": "Kono PDF file dewa hoy nai."}), 400
     _deadline.at = time.time() + TIME_BUDGET
     try:
-        out, used = translate_pdf(f.read())
+        return work(f.read())
     except CheckFailed as e:
         return jsonify({"error": str(e)}), 422
     except ValueError as e:
@@ -789,10 +888,46 @@ def convert():
         return jsonify({"error": f"Convert korte somossa hoyeche: {e}"}), 500
     finally:
         _deadline.at = None
-    resp = send_file(io.BytesIO(out), mimetype="application/pdf",
-                     as_attachment=True, download_name="bangla.pdf")
+
+
+def _pdf_response(out, used=()):
+    resp = send_file(io.BytesIO(out), mimetype="application/pdf", as_attachment=True, download_name="bangla.pdf")
     resp.headers["Cache-Control"] = "no-store"      # nothing is kept anywhere
     resp.headers["X-Review"] = str(len(getattr(_deadline, "weak", [])))
     resp.headers["X-Checked"] = str(getattr(_deadline, "tested", 0))
     resp.headers["X-Engine"] = "+".join(used) or "none"
     return resp
+
+
+@app.route("/api/images", methods=["POST"])
+def images_route():
+    return _guard(lambda data: jsonify(image_rects(data)))
+
+
+@app.route("/api/translate", methods=["POST"])
+def translate_route():
+    """Stage 1 (own 60 s): translate + meaning agent."""
+    def work(data):
+        mapping, used, weak, tested = translate_stage(data, ocr=_json_field("ocr"))
+        resp = jsonify({"texts": mapping, "used": used, "weak": len(weak), "tested": tested})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+    return _guard(work)
+
+
+@app.route("/api/render", methods=["POST"])
+def render_route():
+    """Stage 2 (own 60 s): build the PDF, page + second + design checkers."""
+    texts = _json_field("texts")
+    if not isinstance(texts, dict):
+        return jsonify({"error": "texts dewa hoy nai"}), 400
+    return _guard(lambda data: _pdf_response(render_stage(data, texts, _json_field("ocr"))))
+
+
+@app.route("/api/convert", methods=["POST"])
+@app.route("/convert", methods=["POST"])
+def convert():
+    def work(data):
+        out, used = translate_pdf(data)
+        return _pdf_response(out, used)
+    return _guard(work)
