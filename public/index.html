@@ -25,6 +25,7 @@
   .bar>div{height:100%;width:0;background:#16a34a;transition:width .3s}
   #msg{margin-top:10px;font-size:.92rem;color:var(--soft);text-align:center}
   #msg.err{color:#b91c1c}
+  .opt{display:block;margin:10px 0 0;font-size:.9rem;color:var(--soft)}
   .viewer{display:none}
   .nav{display:flex;gap:8px;align-items:center;justify-content:center;margin-bottom:12px}
   .nav button{flex:0;min-width:44px;padding:7px 14px}
@@ -51,6 +52,7 @@
     <button id="retry" type="button" class="sec" style="display:none">আবার চেষ্টা</button>
     <button id="clear" type="button" class="sec" style="display:none">মুছে ফেলুন</button>
   </div>
+  <label class="opt"><input type="checkbox" id="ocr" checked> ছবির ভেতরের ইংরেজি লেখাও বাংলা করুন <small>(একটু বেশি সময় লাগে)</small></label>
   <div class="bar"><div id="fill"></div></div>
   <div id="msg"></div>
   <div class="row" id="result"></div>
@@ -82,7 +84,7 @@ const CHUNK = 3, PARALLEL = 3, MAX_BYTES = 4 * 1024 * 1024;
 let fileName = '', srcDoc, viewDoc, total = 0, done = {}, failed = [], engines = new Set();
 const ROUNDS = 3;
 let srcInfo = [];
-let reviewN = 0, checkedN = 0;
+let reviewN = 0, checkedN = 0, ocrFail = false;
 let queue = [], stopFlag = false, running = 0, cur = 1, pagesDone = 0, token = 0, openEntry = null;
 
 const msg = (t, err) => { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; };
@@ -99,6 +101,62 @@ async function makeChunk(a, b) {
   return d.save();
 }
 
+let ocrLoad = null;
+function loadOcr() {
+  if (!ocrLoad) ocrLoad = new Promise((ok, no) => {
+    const t = document.createElement('script');
+    t.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+    t.onload = ok; t.onerror = () => no(new Error('OCR লোড হয়নি'));
+    document.head.appendChild(t);
+  });
+  return ocrLoad;
+}
+let ocrWorker = null;
+async function readPictures(bytes, info) {
+  // returns one list per page: [{text, bbox:[x0,y0,x1,y1] in PDF points}]
+  const out = info.map(() => []);
+  if (!info.some(p => p.rects.length)) return out;
+  await loadOcr();
+  if (!ocrWorker) ocrWorker = await Tesseract.createWorker('eng');
+  const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+  const S = 3;
+  for (let i = 0; i < info.length; i++) {
+    if (!info[i].rects.length) continue;
+    const page = await doc.getPage(i + 1);
+    const vp = page.getViewport({ scale: S });
+    const full = document.createElement('canvas'); full.width = vp.width; full.height = vp.height;
+    await page.render({ canvasContext: full.getContext('2d'), viewport: vp }).promise;
+    for (const r of info[i].rects) {
+      const [x0, y0, x1, y1] = r;
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round((x1 - x0) * S)); c.height = Math.max(1, Math.round((y1 - y0) * S));
+      c.getContext('2d').drawImage(full, x0 * S, y0 * S, c.width, c.height, 0, 0, c.width, c.height);
+      const { data } = await ocrWorker.recognize(c);
+      for (const ln of data.lines || []) {
+        const text = (ln.text || '').trim();
+        if (ln.confidence < 60 || (text.match(/[A-Za-z]/g) || []).length < 3) continue;
+        const b = ln.bbox;
+        out[i].push({ text, bbox: [x0 + b.x0 / S, y0 + b.y0 / S, x0 + b.x1 / S, y0 + b.y1 / S] });
+      }
+    }
+    full.width = full.height = 0;
+  }
+  return out;
+}
+
+async function post(url, bytes, extra) {
+  const fd = new FormData();
+  fd.append('pdf', new Blob([bytes], { type: 'application/pdf' }), 'part.pdf');
+  for (const k in (extra || {})) fd.append(k, extra[k]);
+  const res = await fetch(url, { method: 'POST', body: fd });
+  if (!res.ok) {
+    let m = 'সার্ভার এরর ' + res.status;
+    try { m = (await res.json()).error || m; } catch (e) {}
+    throw new Error(m);
+  }
+  return res;
+}
+
 async function runJob(job) {
   const bytes = await makeChunk(job.a, job.b);
   if (bytes.length > MAX_BYTES) {
@@ -109,19 +167,20 @@ async function runJob(job) {
     failed.push({ a: job.a, b: job.b, err: 'পৃষ্ঠাটি ৪ MB এর বেশি বড়' });
     return;
   }
-  let lastErr = '';
+  let lastErr = '', ocr = null;
   for (let t = 0; t < 3 && !stopFlag; t++) {
     try {
-      const fd = new FormData();
-      fd.append('pdf', new Blob([bytes], { type: 'application/pdf' }), 'part.pdf');
-      const res = await fetch('/api/convert', { method: 'POST', body: fd });
-      if (!res.ok) {
-        let m = 'সার্ভার এরর ' + res.status;
-        try { m = (await res.json()).error || m; } catch (e) {}
-        throw new Error(m);
+      if ($('ocr').checked && ocr === null) {       // text inside pictures (best effort)
+        try { ocr = await readPictures(bytes, await (await post('/api/images', bytes)).json()); }
+        catch (e) { ocr = []; ocrFail = true; }
       }
-      reviewN += +res.headers.get('X-Review') || 0; checkedN += +res.headers.get('X-Checked') || 0;
-      (res.headers.get('X-Engine') || '').split('+').filter(Boolean).forEach(e => engines.add(e));
+      const extra = { ocr: JSON.stringify(ocr || []) };
+      // step 1: translate + meaning agent (own time budget)
+      const r1 = await (await post('/api/translate', bytes, extra)).json();
+      reviewN += r1.weak || 0; checkedN += r1.tested || 0;
+      (r1.used || []).forEach(e => engines.add(e));
+      // step 2: build the PDF + page / second / design checkers (own time budget)
+      const res = await post('/api/render', bytes, { ...extra, texts: JSON.stringify(r1.texts) });
       done[job.a] = { a: job.a, b: job.b, bytes: new Uint8Array(await res.arrayBuffer()), doc: null };
       pagesDone += job.b - job.a;
       if (cur >= job.a + 1 && cur <= job.b) show(cur);
@@ -198,8 +257,9 @@ async function buildDownload() {
   $('result').appendChild(a);
   const images = srcInfo.map((x, i) => x.text ? 0 : i + 1).filter(Boolean);
   msg(`✅ ${total} পৃষ্ঠা চেক পাস করেছে` +
-      (checkedN ? ` • অর্থ মেলানো হয়েছে: ${checkedN} অংশ` : ' • অর্থ মেলানো যায়নি (সময় কম)') +
+      (checkedN ? ` • অর্থ মেলানো হয়েছে: ${checkedN} অংশ` : ' • অর্থ মেলানোর মতো লম্বা বাক্য পাওয়া যায়নি') +
       (reviewN ? ` • ⚠ ${reviewN} অংশের অর্থ নিশ্চিত নয়, নিজে দেখে নিন` : '') +
+      (ocrFail ? ' • ছবির লেখা পড়া যায়নি (ইন্টারনেট/OCR সমস্যা), শুধু সাধারণ লেখা অনুবাদ হয়েছে' : '') +
       (images.length ? ` • লেখা নেই (ছবি/ফাঁকা) এমন পৃষ্ঠা অনুবাদ হয়নি: ${images.slice(0, 20).join(', ')}` : ''));
 }
 
@@ -210,7 +270,7 @@ function reset() {
   if (openEntry && openEntry.doc) openEntry.doc.destroy();
   if (viewDoc) viewDoc.destroy();
   dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
-  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0;
+  done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false;
   for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
   $('result').innerHTML = ''; $('viewer').style.display = 'none'; $('fill').style.width = '0';
   $('retry').style.display = $('clear').style.display = 'none'; msg('');
