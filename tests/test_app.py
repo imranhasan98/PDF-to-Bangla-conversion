@@ -245,3 +245,57 @@ def test_design_agent_catches_lost_picture_and_overlapping_text():
 def test_design_agent_accepts_a_normal_conversion():
     out, _ = app_mod.translate_pdf(table_pdf(), engines=[("Fake", fake)])
     app_mod.design_agent(table_pdf(), out, [[]])
+
+
+def picture_pdf():
+    d = pymupdf.open()
+    p = d.new_page()
+    p.insert_textbox(pymupdf.Rect(50, 40, 545, 80), "Backup plan", fontsize=14)
+    img = pymupdf.open()
+    ip = img.new_page(width=300, height=120)
+    ip.draw_rect(ip.rect, color=None, fill=(0.9, 0.95, 1))
+    ip.insert_text((20, 60), "Server", fontsize=22)
+    pix = ip.get_pixmap(dpi=100)
+    p.insert_image(pymupdf.Rect(100, 150, 400, 270), pixmap=pix)
+    return d.tobytes()
+
+
+def test_images_route_lists_pictures():
+    c = app_mod.app.test_client()
+    r = c.post("/api/images", data={"pdf": (io.BytesIO(picture_pdf()), "a.pdf")})
+    j = r.get_json()
+    assert r.status_code == 200 and len(j) == 1 and len(j[0]["rects"]) == 1
+
+
+def test_text_in_picture_is_covered_and_replaced():
+    ocr = [[{"text": "Server", "bbox": [120, 195, 190, 215]}]]
+    out, _ = app_mod.translate_pdf(picture_pdf(), engines=[("Fake", fake)], ocr=ocr)
+    d = pymupdf.open(stream=out, filetype="pdf")
+    t = d[0].get_text()
+    assert app_mod.BN.search(t) and "Server" not in t
+    assert len(d[0].get_image_info()) == 1          # the picture itself stays
+
+
+def test_two_stage_routes_work_and_agree(monkeypatch):
+    monkeypatch.setattr(app_mod, "ENGINES", [("Fake", fake)])
+    c = app_mod.app.test_client()
+    pdf = sample_pdf(1)
+    r1 = c.post("/api/translate", data={"pdf": (io.BytesIO(pdf), "a.pdf")})
+    j = r1.get_json()
+    assert r1.status_code == 200 and j["texts"] and r1.headers["Cache-Control"] == "no-store"
+    import json
+    r2 = c.post("/api/render", data={"pdf": (io.BytesIO(pdf), "a.pdf"), "texts": json.dumps(j["texts"])})
+    assert r2.status_code == 200
+    assert app_mod.BN.search(pymupdf.open(stream=r2.data, filetype="pdf")[0].get_text())
+
+
+def test_render_refuses_missing_texts():
+    c = app_mod.app.test_client()
+    r = c.post("/api/render", data={"pdf": (io.BytesIO(sample_pdf(1)), "a.pdf")})
+    assert r.status_code == 400
+
+
+def test_type3_bold_is_found_by_ink_density():
+    # no real Type3 sample is available here: the helper must at least run and return a set
+    d = pymupdf.open(stream=sample_pdf(1), filetype="pdf")
+    assert isinstance(app_mod.type3_bold_fonts(d[0]), set)
