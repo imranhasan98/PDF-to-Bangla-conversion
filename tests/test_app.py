@@ -299,3 +299,26 @@ def test_type3_bold_is_found_by_ink_density():
     # no real Type3 sample is available here: the helper must at least run and return a set
     d = pymupdf.open(stream=sample_pdf(1), filetype="pdf")
     assert isinstance(app_mod.type3_bold_fonts(d[0]), set)
+
+
+def test_name_column_of_settings_is_translated_but_people_are_not():
+    def table(first):
+        d = pymupdf.open()
+        page = d.new_page()
+        for y, (a, b) in enumerate([("Name", "Value"), (first, "ten")]):
+            for x, t in ((50, a), (250, b)):
+                page.draw_rect(pymupdf.Rect(x, 100 + y * 30, x + 200, 130 + y * 30))
+                page.insert_text((x + 5, 120 + y * 30), t, fontsize=12)
+        return app_mod.get_blocks(page)
+
+    assert not any(b["name"] for b in table("Current owner"))
+    assert any(b["name"] for b in table("Abu Sayed"))
+
+
+def test_bullet_boxes_are_not_counted_as_overlapping_text():
+    d = pymupdf.open()
+    page = d.new_page()
+    for i in range(10):
+        page.insert_text((50, 100 + i * 6), "\u2022  ", fontsize=16)
+    src = d.tobytes()
+    app_mod.design_agent(src, src, [[]])
