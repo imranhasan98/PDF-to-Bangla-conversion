@@ -1,0 +1,5 @@
+flask
+pymupdf>=1.24
+fonttools
+requests
+deep-translator
