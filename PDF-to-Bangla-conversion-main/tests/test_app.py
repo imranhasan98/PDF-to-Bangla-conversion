@@ -403,3 +403,78 @@ def test_audit_skips_labeled_technical_line():
     d.new_page().insert_text((50, 100), "A. |-+- policy='round-robin 0' prio=1 status=undef")
     src = d.tobytes()
     app_mod.audit(src, src)
+
+
+def test_hardware_spec_strings_stay_verbatim():
+    for s in ("SATA 6Gb/s.", "SATA 3Gb/s.", "SATA 1.5Gb/s.", "SAS 6Gb/s."):
+        assert app_mod.is_technical(s), s
+    assert not app_mod.is_technical("Use a SATA 6Gb/s drive for better speed.")
+
+
+def test_expanded_engines_include_independent_backends():
+    names = [n for n, _ in app_mod.ENGINES]
+    assert len(names) >= 10
+    for expected in ("Google", "DuckDuckGo", "Yandex", "Mozhi-Google", "MyMemory", "Google-4", "Google-5", "Google-6", "Google-7"):
+        assert expected in names, expected
+
+
+def test_failed_engine_is_never_retried_and_next_uses_new_api(monkeypatch):
+    calls = []
+
+    def bad_engine(texts):
+        calls.append("Bad")
+        raise RuntimeError("timeout")
+
+    def partial_engine(texts):
+        calls.append("Partial")
+        return {t: t for t in texts}  # invalid: still English
+
+    def good_engine(texts):
+        calls.append("Good")
+        return fake(texts)
+
+    monkeypatch.setattr(app_mod, "DEAD", {})
+    monkeypatch.setattr(app_mod, "ENGINES", [("Bad", bad_engine), ("Partial", partial_engine), ("Good", good_engine)])
+    import json
+    c = app_mod.app.test_client()
+    pdf = sample_pdf(1)
+
+    # First call: Bad fails (global dead), Partial fails (job-level skip only), Good succeeds
+    r1 = c.post("/api/translate", data={"pdf": (io.BytesIO(pdf), "a.pdf")})
+    j1 = r1.get_json()
+    assert r1.status_code == 200
+    assert calls == ["Bad", "Partial", "Good"]
+    assert j1["dead"] == ["Bad"]
+    assert set(j1["failed"]) == {"Bad", "Partial"}
+    assert j1["used"] == ["Good"]
+
+    # Second call (retry with skip from first call): neither Bad nor Partial is called again
+    calls.clear()
+    r2 = c.post("/api/translate", data={
+        "pdf": (io.BytesIO(pdf), "a.pdf"),
+        "skip": json.dumps(["Bad", "Partial"]),
+    })
+    assert r2.status_code == 200
+    assert calls == ["Good"]
+
+    # If all engines are skipped for this job, refuse immediately without calling any old API
+    calls.clear()
+    r3 = c.post("/api/translate", data={
+        "pdf": (io.BytesIO(pdf), "a.pdf"),
+        "skip": json.dumps(["Bad", "Partial", "Good"]),
+    })
+    j3 = r3.get_json()
+    assert r3.status_code == 422 and j3["allSkipped"] is True and calls == []
+
+
+def test_meaning_alternatives_skip_already_used_engine(monkeypatch):
+    seen = []
+    monkeypatch.setattr(app_mod, "_deadline", type("D", (), {"used": ["UsedEng"], "skip": set(), "client_dead": set()})())
+    monkeypatch.setattr(app_mod, "DEAD", {})
+    monkeypatch.setattr(app_mod, "ENGINES", [
+        ("UsedEng", lambda xs, to="bn": (seen.append("UsedEng"), {t: "পুরোনো বাংলা" for t in xs})[1]),
+        ("NewEng", lambda xs, to="bn": (seen.append("NewEng"), {t: "নতুন বাংলা" for t in xs})[1]),
+    ])
+    alts = app_mod.alternatives_from_engines(["hello world test sentence"])
+    assert seen == ["NewEng"]
+    assert alts["hello world test sentence"] == ["নতুন বাংলা"]

@@ -368,9 +368,12 @@ async function post(url, bytes, extra) {
   for (const k in (extra || {})) fd.append(k, extra[k]);
   const res = await fetch(url, { method: 'POST', body: fd });
   if (!res.ok) {
-    let m = 'সার্ভার এরর ' + res.status;
-    try { const j = await res.json(); m = j.error || m; (j.dead || []).forEach(n => dead.add(n)); if (j.allDead) allDead = true; } catch (e) {}
-    throw new Error(m);
+    let m = 'সার্ভার এরর ' + res.status, j = {};
+    try { j = await res.json(); m = j.error || m; (j.dead || []).forEach(n => dead.add(n)); if (j.allDead) allDead = true; } catch (e) {}
+    const err = new Error(m);
+    err.dead = j.dead || []; err.tried = j.tried || []; err.failed = j.failed || [];
+    err.allDead = !!j.allDead; err.allSkipped = !!j.allSkipped;
+    throw err;
   }
   return res;
 }
@@ -379,14 +382,16 @@ async function runJob(job) {
   const bytes = await makeChunk(job.a, job.b);
   if (bytes.length > MAX_BYTES) {
     if (job.b - job.a > 1) {                       // too big: split into single pages
-      for (let p = job.a; p < job.b; p++) queue.push({ a: p, b: p + 1 });
+      for (let p = job.a; p < job.b; p++) queue.push({ a: p, b: p + 1, skip: [...(job.skip || [])] });
       return;
     }
-    failed.push({ a: job.a, b: job.b, err: 'পৃষ্ঠাটি ৪ MB এর বেশি বড়' });
+    failed.push({ a: job.a, b: job.b, err: 'পৃষ্ঠাটি ৪ MB এর বেশি বড়', skip: [...(job.skip || [])], noNewApi: true });
     return;
   }
-  let lastErr = '', ocr = null;
+  const skip = new Set(job.skip || []);
+  let lastErr = '', ocr = null, noNewApi = false;
   for (let t = 0; t < 2 && !stopFlag && !allDead; t++) {
+    let stepUsed = [];
     try {
       if ($('ocr').checked && ocr === null) {       // text inside pictures (best effort)
         try {
@@ -400,21 +405,31 @@ async function runJob(job) {
         }
       }
       const extra = { ocr: JSON.stringify(ocr || []) };
-      // step 1: translate + meaning agent (own time budget)
+      // step 1: translate + meaning agent (own time budget); never reuse APIs that already failed for this job
       const r1 = await (await post('/api/translate', bytes, { ...extra, slot: job.a + t,
-        dead: JSON.stringify([...dead]), agent: total > 100 ? '0' : '1' })).json();
+        dead: JSON.stringify([...dead]), skip: JSON.stringify([...skip]), agent: total > 100 ? '0' : '1' })).json();
       (r1.dead || []).forEach(n => dead.add(n));
+      (r1.failed || []).forEach(n => skip.add(n));
+      stepUsed = r1.used || [];
       reviewN += r1.weak || 0; checkedN += r1.tested || 0;
-      (r1.used || []).forEach(e => engines.add(e));
+      stepUsed.forEach(e => engines.add(e));
       // step 2: build the PDF + page / second / design checkers (own time budget)
       const res = await post('/api/render', bytes, { ...extra, texts: JSON.stringify(r1.texts) });
       done[job.a] = { a: job.a, b: job.b, bytes: new Uint8Array(await res.arrayBuffer()), doc: null };
       pagesDone += job.b - job.a; setSt(job.a, job.b, 'done'); speedUp();
       if (cur >= job.a + 1 && cur <= job.b) show(cur);
       return;
-    } catch (e) { lastErr = e.message; slowDown(); await sleep(1500); }
+    } catch (e) {
+      lastErr = e.message;
+      (e.tried || []).forEach(n => skip.add(n));
+      (e.failed || []).forEach(n => skip.add(n));
+      stepUsed.forEach(n => skip.add(n));          // render failed after translate -> next retry must use new API(s)
+      job.skip = [...skip];
+      if (e.allSkipped) { noNewApi = true; break; }
+      slowDown(); await sleep(1500);
+    }
   }
-  if (!stopFlag) { failed.push({ a: job.a, b: job.b, err: lastErr }); setSt(job.a, job.b, 'fail'); }
+  if (!stopFlag) { failed.push({ a: job.a, b: job.b, err: lastErr, skip: [...skip], noNewApi }); setSt(job.a, job.b, 'fail'); }
 }
 
 async function worker(idx) {
@@ -439,14 +454,16 @@ async function pump() {
   for (let round = 1; !stopFlag; round++) {
     const before = pagesDone;
     await Promise.all(Array.from({ length: PARALLEL }, (_, i) => worker(i)));
-    if (!failed.length || stopFlag || allDead) break;
+    const retryable = failed.filter(f => !f.noNewApi);
+    const stuck = failed.filter(f => f.noNewApi);
+    if (!retryable.length || stopFlag || allDead) break;
     stalled = pagesDone > before ? 0 : stalled + 1;
     if (stalled >= 5 || round >= 40) break;
-    msg(`${failed.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, সার্ভার ধীরে চলছে। নিজে থেকে আবার চেষ্টা হচ্ছে (চেষ্টা ${round + 1})। কিছু করতে হবে না...`);
-    for (const f of failed) setSt(f.a, f.b, 'retry');
+    msg(`${retryable.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, নতুন API দিয়ে নিজে থেকে আবার চেষ্টা হচ্ছে (চেষ্টা ${round + 1})। কিছু করতে হবে না...`);
+    for (const f of retryable) setSt(f.a, f.b, 'retry');
     await sleep(Math.min(3000 * (stalled + 1), 30000));
-    for (const f of failed) for (let p = f.a; p < f.b; p++) queue.push({ a: p, b: p + 1 });  // one page at a time
-    failed = [];
+    for (const f of retryable) for (let p = f.a; p < f.b; p++) queue.push({ a: p, b: p + 1, skip: [...(f.skip || [])] });  // one page at a time, never reusing failed APIs
+    failed = stuck;
   }
   let ready = false;
   if (!stopFlag && !failed.length && pagesDone === total) {
@@ -457,7 +474,7 @@ async function pump() {
     msg($('msg').textContent + ' — সব পৃষ্ঠা পাস না করা পর্যন্ত ডাউনলোড দেওয়া হবে না।' +
         (failed.length ? ' প্রথম এরর: ' + failed[0].err : ''), true);
   }
-  if (!ready && (failed.length || queue.length)) $('retry').style.display = '';
+  if (!ready && (failed.some(f => !f.noNewApi) || queue.length)) $('retry').style.display = '';
   $('stop').disabled = true; $('go').disabled = false; $('file').disabled = false;
   $('clear').disabled = false;
 }
@@ -655,7 +672,13 @@ $('go').onclick = async () => {
   progress(); pump();
 };
 $('stop').onclick = () => { stopFlag = true; msg('থামানো হচ্ছে...'); };
-$('retry').onclick = () => { queue = queue.concat(failed.map(f => ({ a: f.a, b: f.b }))); failed = []; pump(); };
+$('retry').onclick = () => {
+  const retryable = failed.filter(f => !f.noNewApi);
+  if (!retryable.length) return msg('এই পৃষ্ঠাগুলোর জন্য আর কোনো নতুন API বাকি নেই।', true);
+  queue = queue.concat(retryable.map(f => ({ a: f.a, b: f.b, skip: [...(f.skip || [])] })));
+  failed = failed.filter(f => f.noNewApi);
+  pump();
+};
 </script>
 </body>
 </html>
