@@ -812,32 +812,54 @@ def get_blocks(page, name_cols=None):
             out.append(pc)
     cells = [c for c in cells if re.search(r"[^\W_]", c["text"])]
     W, H = page.rect.width, page.rect.height
-    rules = [d["rect"] for d in page.get_drawings() if d["rect"].height <= 6 and d["rect"].width > 40]
+    drawings = page.get_drawings()
+    rules = [d["rect"] for d in drawings if d["rect"].height <= 6 and d["rect"].width > 40]
+    frames = [d["rect"] for d in drawings if 40 < d["rect"].width < W * 0.98 and 20 < d["rect"].height < H * 0.98]
     blockers = rules + [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
     right = max([o["rect"].x1 for o in out + cells], default=W - 30)
     left_margin = min([o["rect"].x0 for o in out + cells], default=30)
+    toc_x1s = [o["rect"].x1 for o in out + cells if TOC_DOTS.match(o["text"])]
+    toc_right = max(toc_x1s) + 1 if len(toc_x1s) >= 2 else None
+    if toc_right is not None:
+        for c in cells:
+            if TOC_DOTS.match(c["text"]):
+                c["box"].x1 = toc_right
     for pc in out:
         r = pc["rect"]
         if pc["rotate"]:
             pc["box"], pc["align"] = pymupdf.Rect(r), "left"
             continue
         limit = H - 20
+        rule_limit = None
         for o in out:  # nearest text below that overlaps horizontally
             if o is not pc and o["rect"].y0 >= r.y1 - 1 and min(r.x1, o["rect"].x1) - max(r.x0, o["rect"].x0) > 1:
                 limit = min(limit, o["rect"].y0 - 1)
-        for y in blockers:        # a ruled line or a picture below also ends the space
+        for y in rules:           # a ruled line below ends the space and must never be crossed
+            if y.y0 >= r.y1 - 2 and min(r.x1, y.x1) - max(r.x0, y.x0) > 1:
+                limit = min(limit, y.y0 - 0.5)
+                if y.y0 <= r.y1 + pc["size"] * 0.8 and min(r.x1, y.x1) - max(r.x0, y.x0) > r.width * 0.5:
+                    rule_limit = y.y0 if rule_limit is None else min(rule_limit, y.y0)
+        for y in blockers:        # a picture below also ends the space
             if y.y0 >= r.y1 - 2 and min(r.x1, y.x1) - max(r.x0, y.x0) > 1:
                 limit = min(limit, y.y0 - 0.5)
         for tb in tables:
             if tb.y0 >= r.y1 - 2 and min(r.x1, tb.x1) - max(r.x0, tb.x0) > 1:
                 limit = min(limit, tb.y0 - 0.5)
+        # innermost drawn rectangle containing this text (e.g. cover title box, callout frame)
+        mid = (r.tl + r.br) / 2
+        enc = [fr for fr in frames if mid in fr and fr.width >= r.width - 2 and fr.height >= r.height - 2]
+        frame = min(enc, key=lambda fr: fr.get_area()) if enc else None
         grow = max(r.height, pc["size"] * 1.5)
         up = pc["size"] * 0.35  # Bangla glyphs sit lower than Latin ones
         x0, x1 = r.x0, r.x1 + 1
-        centered = abs((r.x0 + r.x1) / 2 - W / 2) < 4 and r.width < 0.7 * W and r.height < pc["size"] * 1.8
-        right_aligned = (not centered and pc.get("lines", 1) == 1 and r.width < 0.85 * W
+        if frame:
+            centered = abs((r.x0 + r.x1) / 2 - (frame.x0 + frame.x1) / 2) < 6 and r.height < pc["size"] * 1.8
+        else:
+            centered = abs((r.x0 + r.x1) / 2 - W / 2) < 4 and r.width < 0.7 * W and r.height < pc["size"] * 1.8
+        is_toc = bool(TOC_DOTS.match(pc["text"]))
+        right_aligned = (not centered and not is_toc and pc.get("lines", 1) == 1 and r.width < 0.85 * W
                          and abs(r.x1 - right) <= 5 and r.x0 - left_margin > 60)
-        if pc.get("lines", 1) == 1 and not right_aligned:
+        if pc.get("lines", 1) == 1 and not right_aligned and not is_toc:
             beside = [o["rect"].x0 - 3 for o in out + cells
                       if o is not pc and o["rect"].x0 >= r.x1 - 1 and o["rect"].y0 < r.y1 and o["rect"].y1 > r.y0]
             x1 = max(x1, min(beside + [max(right, r.x1 + r.width * 0.5)] + [W - 15]))
@@ -846,19 +868,27 @@ def get_blocks(page, name_cols=None):
                        if o is not pc and o["rect"].x1 <= r.x0 + 1 and o["rect"].y0 < r.y1 and o["rect"].y1 > r.y0]
             x0 = max(on_left + [left_margin])
             x1 = r.x1 + 2
+        if is_toc and toc_right is not None:
+            x1 = toc_right
         pc["align"] = "center" if centered else ("right" if right_aligned else "left")
+        y0 = r.y0 - up
         y1 = max(r.y1 + 2, min(r.y1 + grow, limit))
-        if pc.get("lines", 1) == 1 and y1 - (r.y0 - up) < pc["size"] * 2.05:
-            y1 = max(y1, r.y0 - up + pc["size"] * 2.05)
-        pc["box"] = pymupdf.Rect(x0, r.y0 - up, x1, y1)
-        if pc["size"] >= 14 and pc.get("lines", 1) == 1:
-            under = [y.y0 for y in rules if r.y1 - pc["size"] * 0.35 <= y.y0 <= r.y1 + pc["size"] * 0.35
-                     and min(r.x1, y.x1) - max(r.x0, y.x0) > r.width * 0.5]
-            if under:
-                pc["box"].y1 = min(under) - 1
-                pc["box"].y0 = pc["box"].y1 - pc["size"] * 1.6
+        if rule_limit is not None and pc.get("lines", 1) == 1:
+            # keep single-line text (headers AND big titles) strictly above the horizontal line below it
+            y1 = rule_limit - 1.5
+            y0 = max(2, y1 - pc["size"] * (1.6 if pc["size"] >= 14 else 1.85))
+        elif pc.get("lines", 1) == 1 and y1 - y0 < pc["size"] * 2.05:
+            y1 = max(y1, y0 + pc["size"] * 2.05)
+        pc["box"] = pymupdf.Rect(x0, y0, x1, y1)
         if centered:
-            pc["box"].x0, pc["box"].x1 = min(r.x0, W - right), max(r.x1, right)
+            if frame:
+                pc["box"].x0, pc["box"].x1 = frame.x0 + 6, frame.x1 - 6
+            else:
+                pc["box"].x0, pc["box"].x1 = min(r.x0, W - right), max(r.x1, right)
+        elif frame:
+            pc["box"].x0 = max(pc["box"].x0, frame.x0 + 6)
+            pc["box"].x1 = min(pc["box"].x1, frame.x1 - 6)
+            pc["box"].y1 = min(pc["box"].y1, frame.y1 - 4)
     return out + cells
 
 
@@ -1127,9 +1157,39 @@ def render_stage(pdf_bytes, texts, ocr=None):
                 f"color:rgb({r},{g},{bl});line-height:{1.0 if ('cell' not in b and b.get('lines', 1) == 1) else (1.1 if 'cell' in b else 1.2)};margin:0;padding:0;text-align:{b['align']};"
                 f"text-decoration:{'underline' if b.get('underline') else 'none'};}}"
             )
+            rendered_text = mapping.get(b["text"], b["text"])
+            toc_src = TOC_DOTS.match(b["text"]) if not b["rotate"] else None
+            toc_out = TOC_DOTS.match(rendered_text) if toc_src else None
+            if toc_src:
+                if toc_out:
+                    t_title, t_num = toc_out.group(1).strip(), toc_out.group(3).strip()
+                else:
+                    t_title, t_num = rendered_text.strip(), bn_digits(toc_src.group(3).strip())
+                bx = b["box"]
+                num_w = max(b["size"] * 3.0, 26)
+                t_box = pymupdf.Rect(bx.x0, bx.y0, bx.x1 - num_w - 4, bx.y1)
+                n_box = pymupdf.Rect(bx.x1 - num_w, bx.y0, bx.x1, bx.y1)
+                css_n = css.replace(f"text-align:{b['align']};", "text-align:right;")
+                css_t = css.replace(f"text-align:{b['align']};", "text-align:left;")
+                sp1, _ = page.insert_htmlbox(t_box, f"<p>{mix_html(t_title, b['bold'])}</p>",
+                                             css=css_t, archive=archive, scale_low=0)
+                sp2, _ = page.insert_htmlbox(n_box, f"<p>{mix_html(t_num, b['bold'])}</p>",
+                                             css=css_n, archive=archive, scale_low=0)
+                if sp1 < 0 or sp2 < 0:
+                    raise CheckFailed(f"Output check failed: lekha bosano jay nai: '{b['text'][:60]}'")
+                t_words = [w for w in page.get_text("words") if pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in t_box]
+                n_words = [w for w in page.get_text("words") if pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in n_box]
+                if t_words and n_words:
+                    dot_x0 = max(w[2] for w in t_words) + 4
+                    dot_x1 = min(w[0] for w in n_words) - 4
+                    dot_y = max(w[3] for w in n_words) - b["size"] * 0.25
+                    if dot_x1 > dot_x0 + 4:
+                        page.draw_line((dot_x0, dot_y), (dot_x1, dot_y),
+                                       color=(r / 255, g / 255, bl / 255), width=0.65, dashes="[1 2.2] 0")
+                continue
             spare, _ = page.insert_htmlbox(
                 b["box"],
-                f"<p>{mix_html(mapping.get(b['text'], b['text']), b['bold']).replace(chr(10), '<br>')}</p>",
+                f"<p>{mix_html(rendered_text, b['bold']).replace(chr(10), '<br>')}</p>",
                 css=css, archive=archive, scale_low=0, rotate=b["rotate"],
             )
             if spare < 0:

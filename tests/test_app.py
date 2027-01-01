@@ -505,3 +505,35 @@ def test_right_aligned_and_short_metadata_lines_keep_format():
     assert blocks["TrioNAS LX U400HA"]["align"] == "right"
     assert blocks["Models :"]["box"].height >= 14 * 2.0
     assert blocks["TrioNAS LX U400HA"]["box"].height >= 14 * 2.0
+
+
+def test_centered_title_stays_inside_drawn_frame():
+    d = pymupdf.open()
+    pg = d.new_page(width=595, height=842)
+    pg.draw_rect(pymupdf.Rect(150, 200, 445, 400), color=(0, 0, 0), width=1)
+    w = pymupdf.get_text_length("User Guide", fontname="hebo", fontsize=16)
+    pg.insert_text((297.5 - w / 2, 290), "User Guide", fontsize=16, fontname="hebo")
+    b = [x for x in app_mod.get_blocks(pg) if x["text"] == "User Guide"][0]
+    assert b["align"] == "center"
+    assert b["box"].x0 >= 155 and b["box"].x1 <= 440
+
+
+def test_small_header_stays_above_horizontal_rule():
+    d = pymupdf.open()
+    pg = d.new_page(width=595, height=842)
+    pg.insert_text((56, 52), "e-Cert (Server) User Guide - Microsoft IIS 7.0", fontsize=9)
+    pg.draw_line((56, 56), (540, 56), color=(0, 0, 0), width=1)
+    b = [x for x in app_mod.get_blocks(pg) if "User Guide" in x["text"]][0]
+    assert b["box"].y1 <= 55.5
+
+
+def test_toc_dot_leader_aligns_page_numbers_on_right():
+    d = pymupdf.open()
+    pg = d.new_page(width=595, height=400)
+    pg.insert_text((56, 80), "A.  Guidelines for Applicant " + "." * 65 + " 3", fontsize=11)
+    pg.insert_text((56, 102), "B.  Generating CSR " + "." * 80 + " 14", fontsize=11)
+    out, _ = app_mod.translate_pdf(d.tobytes(), engines=[("Fake", lambda xs: {t: "শর্ট শিরোনাম" for t in xs})])
+    od = pymupdf.open(stream=out, filetype="pdf")
+    num_words = [w for w in od[0].get_text("words") if w[4] in ("৩", "১৪")]
+    assert len(num_words) == 2
+    assert abs(num_words[0][2] - num_words[1][2]) < 3
