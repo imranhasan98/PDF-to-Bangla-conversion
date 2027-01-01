@@ -848,8 +848,8 @@ def get_blocks(page, name_cols=None):
             x1 = r.x1 + 2
         pc["align"] = "center" if centered else ("right" if right_aligned else "left")
         y1 = max(r.y1 + 2, min(r.y1 + grow, limit))
-        if pc.get("lines", 1) == 1 and y1 - (r.y0 - up) < pc["size"] * 1.75:
-            y1 = max(y1, r.y0 - up + pc["size"] * 1.75)
+        if pc.get("lines", 1) == 1 and y1 - (r.y0 - up) < pc["size"] * 2.05:
+            y1 = max(y1, r.y0 - up + pc["size"] * 2.05)
         pc["box"] = pymupdf.Rect(x0, r.y0 - up, x1, y1)
         if pc["size"] >= 14 and pc.get("lines", 1) == 1:
             under = [y.y0 for y in rules if r.y1 - pc["size"] * 0.35 <= y.y0 <= r.y1 + pc["size"] * 0.35
@@ -1124,7 +1124,7 @@ def render_stage(pdf_bytes, texts, ocr=None):
                 "@font-face{font-family:ns;src:url(NotoSans-Regular.ttf);}"
                 "@font-face{font-family:nsb;src:url(NotoSans-Bold.ttf);}"
                 f"*{{font-family:{'bnb' if b['bold'] else 'bn'};font-size:{b['size']:.1f}pt;"
-                f"color:rgb({r},{g},{bl});line-height:{1.1 if 'cell' in b else 1.2};margin:0;padding:0;text-align:{b['align']};"
+                f"color:rgb({r},{g},{bl});line-height:{1.0 if ('cell' not in b and b.get('lines', 1) == 1) else (1.1 if 'cell' in b else 1.2)};margin:0;padding:0;text-align:{b['align']};"
                 f"text-decoration:{'underline' if b.get('underline') else 'none'};}}"
             )
             spare, _ = page.insert_htmlbox(
