@@ -601,6 +601,9 @@ def continues(prev, run):
         return False
     if only_model_names(prev["text"]) or only_model_names(run["text"]):
         return False
+    # short standalone metadata/heading lines (e.g. "Version 1.1.0" / "August 2015") stay separate
+    if prev["lines"] == 1 and prev["last_rect"].width < size * 8 and run["rect"].width < size * 10:
+        return False
     # a short line that ends a sentence closes the paragraph
     return not (prev["last"].endswith((".", ":", ".”", '."')) and prev["last_rect"].x1 < run["rect"].x1 - size * 4)
 
@@ -812,6 +815,7 @@ def get_blocks(page, name_cols=None):
     rules = [d["rect"] for d in page.get_drawings() if d["rect"].height <= 6 and d["rect"].width > 40]
     blockers = rules + [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
     right = max([o["rect"].x1 for o in out + cells], default=W - 30)
+    left_margin = min([o["rect"].x0 for o in out + cells], default=30)
     for pc in out:
         r = pc["rect"]
         if pc["rotate"]:
@@ -829,14 +833,24 @@ def get_blocks(page, name_cols=None):
                 limit = min(limit, tb.y0 - 0.5)
         grow = max(r.height, pc["size"] * 1.5)
         up = pc["size"] * 0.35  # Bangla glyphs sit lower than Latin ones
-        x1 = r.x1 + 1
-        if pc.get("lines", 1) == 1:
+        x0, x1 = r.x0, r.x1 + 1
+        centered = abs((r.x0 + r.x1) / 2 - W / 2) < 4 and r.width < 0.7 * W and r.height < pc["size"] * 1.8
+        right_aligned = (not centered and pc.get("lines", 1) == 1 and r.width < 0.85 * W
+                         and abs(r.x1 - right) <= 5 and r.x0 - left_margin > 60)
+        if pc.get("lines", 1) == 1 and not right_aligned:
             beside = [o["rect"].x0 - 3 for o in out + cells
                       if o is not pc and o["rect"].x0 >= r.x1 - 1 and o["rect"].y0 < r.y1 and o["rect"].y1 > r.y0]
             x1 = max(x1, min(beside + [max(right, r.x1 + r.width * 0.5)] + [W - 15]))
-        pc["box"] = pymupdf.Rect(r.x0, r.y0 - up, x1, max(r.y1 + 2, min(r.y1 + grow, limit)))
-        centered = abs((r.x0 + r.x1) / 2 - W / 2) < 4 and r.width < 0.7 * W and r.height < pc["size"] * 1.8
-        pc["align"] = "center" if centered else "left"
+        if right_aligned:
+            on_left = [o["rect"].x1 + 4 for o in out + cells
+                       if o is not pc and o["rect"].x1 <= r.x0 + 1 and o["rect"].y0 < r.y1 and o["rect"].y1 > r.y0]
+            x0 = max(on_left + [left_margin])
+            x1 = r.x1 + 2
+        pc["align"] = "center" if centered else ("right" if right_aligned else "left")
+        y1 = max(r.y1 + 2, min(r.y1 + grow, limit))
+        if pc.get("lines", 1) == 1 and y1 - (r.y0 - up) < pc["size"] * 1.75:
+            y1 = max(y1, r.y0 - up + pc["size"] * 1.75)
+        pc["box"] = pymupdf.Rect(x0, r.y0 - up, x1, y1)
         if pc["size"] >= 14 and pc.get("lines", 1) == 1:
             under = [y.y0 for y in rules if r.y1 - pc["size"] * 0.35 <= y.y0 <= r.y1 + pc["size"] * 0.35
                      and min(r.x1, y.x1) - max(r.x0, y.x0) > r.width * 0.5]

@@ -508,7 +508,6 @@ async function buildDownload() {
   a.className = 'dl'; a.href = url; a.download = fileName.replace(/\.pdf$/i, '') + '_bangla.pdf';
   a.textContent = 'বাংলা PDF ডাউনলোড করুন';
   $('result').appendChild(a);
-  a.click();                                // the whole file downloads by itself at the end
   const images = srcInfo.map((x, i) => x.text ? 0 : i + 1).filter(Boolean);
   msg(`✅ ${total} পৃষ্ঠা চেক পাস করেছে` +
       (checkedN ? ` • অর্থ মেলানো হয়েছে: ${checkedN} অংশ` : (total > 100 ? ' • বড় ফাইল, তাই গতির জন্য অর্থ মেলানো বন্ধ ছিল' : ' • অর্থ মেলানোর মতো লম্বা বাক্য পাওয়া যায়নি')) +

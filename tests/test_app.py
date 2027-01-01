@@ -487,3 +487,19 @@ def test_meaning_alternatives_skip_already_used_engine(monkeypatch):
     alts = app_mod.alternatives_from_engines(["hello world test sentence"])
     assert seen == ["NewEng"]
     assert alts["hello world test sentence"] == ["নতুন বাংলা"]
+
+
+def test_right_aligned_and_short_metadata_lines_keep_format():
+    d = pymupdf.open()
+    pg = d.new_page(width=595, height=842)
+    pg.insert_text((56, 300), "Main Heading", fontsize=14, fontname="hebo")
+    pg.insert_text((488, 375), "Models :", fontsize=14, fontname="hebo")
+    pg.insert_text((423, 392), "TrioNAS LX U400HA", fontsize=14, fontname="hebo")
+    pg.insert_text((56, 700), "Version 1.1.0", fontsize=14, fontname="hebo")
+    pg.insert_text((56, 717), "August 2015", fontsize=14, fontname="hebo")
+    blocks = {b["text"]: b for b in app_mod.get_blocks(pg)}
+    assert "Version 1.1.0" in blocks and "August 2015" in blocks
+    assert blocks["Models :"]["align"] == "right"
+    assert blocks["TrioNAS LX U400HA"]["align"] == "right"
+    assert blocks["Models :"]["box"].height >= 14 * 1.7
+    assert blocks["TrioNAS LX U400HA"]["box"].height >= 14 * 1.7
