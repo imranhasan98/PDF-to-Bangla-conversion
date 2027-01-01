@@ -322,3 +322,84 @@ def test_bullet_boxes_are_not_counted_as_overlapping_text():
         page.insert_text((50, 100 + i * 6), "\u2022  ", fontsize=16)
     src = d.tobytes()
     app_mod.design_agent(src, src, [[]])
+
+
+def test_numbers_only_joins_thousands_commas():
+    assert app_mod.numbers("1,000 disks") == app_mod.numbers("1000 disks")
+    assert app_mod.numbers("10.10.10.100:3260,1") == app_mod.numbers("10.10.10.100:3260 1")
+    assert app_mod.numbers("10.10.10.100,3260") == app_mod.numbers("10.10.10.100 3260")
+
+
+def test_technical_cli_lines_stay_verbatim_but_prose_translates():
+    tech = [
+        "# vi /etc/iscsi/initiatorname.iscsi",
+        "node.session.timeo.replacement_timeout = 30",
+        "mpathb (32033001378901d00) dm-3 Qsan,p600-d316",
+        "no_path_retry 5",
+        "lrwxrwxrwx 1 root root 7 jul 28 18:34 qsan -> ../dm-3",
+        "LAN0 => MAC 00:13:78:xx:xx:xx Addr:192.168.x.x Mask:255.255.0.0",
+        "group_by_serial",
+    ]
+    for line in tech:
+        assert app_mod.is_technical(line), line
+    prose = [
+        "These settings will go into the configuration file - /etc/exports on TrioNAS LX HA.",
+        "Edit /etc/multipath.conf, and insert the WWN of local disk into the blacklist.",
+        "reset_network: Reset all of network ports to factory default setting.",
+        "Keep the 25 spare disks in the rack.",
+    ]
+    for line in prose:
+        assert not app_mod.is_technical(line), line
+    d = pymupdf.open()
+    pg = d.new_page()
+    pg.insert_text((50, 80), "# vi /etc/iscsi/iscsid.conf", fontsize=11)
+    pg.insert_text((50, 120), "Restart the service after saving.", fontsize=11)
+    out, _ = app_mod.translate_pdf(d.tobytes(), engines=[("Fake", fake)])
+    txt = pymupdf.open(stream=out)[0].get_text()
+    assert "# vi /etc/iscsi/iscsid.conf" in txt and app_mod.BN.search(txt)
+
+
+def test_engine_404_and_503_cooldown(monkeypatch):
+    class Resp:
+        def __init__(self, code):
+            self.status_code = code
+
+    class Err(Exception):
+        def __init__(self, code):
+            self.response = Resp(code)
+
+    monkeypatch.setattr(app_mod, "DEAD", {})
+    assert app_mod.is_exhausted(Err(404))
+    app_mod._mark_dead("Dead404", Err(404))
+    app_mod._mark_dead("Down503", Err(503))
+    assert "Dead404" in app_mod.dead_names() and "Down503" in app_mod.dead_names()
+    assert app_mod.DEAD["Dead404"] > app_mod.DEAD["Down503"]
+
+
+def test_split_span_by_cells_splits_merged_columns():
+    cells = [pymupdf.Rect(100, 100, 200, 120), pymupdf.Rect(200, 100, 300, 120)]
+    sp = {"text": "Version Owner ", "bbox": (155, 104, 245, 116), "size": 10}
+    words = [(155, 104, 195, 116, "Version"), (205, 104, 245, 116, "Owner")]
+    parts = app_mod._split_span_by_cells(sp, cells, words)
+    assert [p["text"] for p in parts] == ["Version", "Owner"]
+
+
+def test_model_lines_are_not_merged():
+    d = pymupdf.open()
+    pg = d.new_page()
+    pg.insert_text((300, 100), "TrioNAS LX U400HA", fontsize=12)
+    pg.insert_text((300, 116), "TrioNAS LX U600HA", fontsize=12)
+    texts = [b["text"] for b in app_mod.get_blocks(pg)]
+    assert "TrioNAS LX U400HA" in texts and "TrioNAS LX U600HA" in texts
+
+
+def test_dari_after_latin_uses_bangla_font():
+    out = app_mod.mix_html("যোগ করুন TIP।", False)
+    assert '<span style="font-family:ns">TIP</span>।' in out
+
+
+def test_audit_skips_labeled_technical_line():
+    d = pymupdf.open()
+    d.new_page().insert_text((50, 100), "A. |-+- policy='round-robin 0' prio=1 status=undef")
+    src = d.tobytes()
+    app_mod.audit(src, src)

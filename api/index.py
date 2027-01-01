@@ -75,7 +75,7 @@ def numbers(text):
     text = "".join(str(unicodedata.digit(c)) if c.isdigit() and unicodedata.digit(c, None) is not None else c
                    for c in text)
     text = text.translate(BN_DIGITS)
-    text = re.sub(r"(?<=\d),(?=\d)", "", text)
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
     # ordinals and "5 million" style amounts are legitimately rewritten in Bangla
     text = re.sub(r"\d+(?:\.\d+)?\s*(?:st|nd|rd|th|k|thousand|million|billion|lakh|crore)\b", " ", text, flags=re.I)
     return Counter(re.findall(r"\d+", text))
@@ -87,6 +87,39 @@ def only_model_names(text):
     return any(re.search(r"\d", w) for w in words) and all(
         re.search(r"\d", w) or sum(c.isupper() for c in w) >= 2 and (len(w) <= 3 or any(c.islower() for c in w))
         for w in words)
+
+
+TECH_PROMPT = re.compile(r"^(?:\]#|#|\$)\s+(?:[a-z/]|-|\[)|^console>\s*", re.I)
+TECH_PERM = re.compile(r"^[dlcbps-][rwx-]{9}\s+\d+\s+")
+TECH_DOT_KV = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\s*=")
+TECH_SNAKE_ONLY = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:\s+(?:\"[^\"]*\"|\S+)){0,3}$")
+TECH_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*[A-Za-z0-9_./:-]+$")
+TECH_PATH_FILE = re.compile(r"^(?:/[\w./@*\"'=+-]+|[\w.-]+\.(?:rpm|conf|iscsi|gz|tar|sh|log|bin))$", re.I)
+TECH_MULTIPATH = re.compile(
+    r"^(?:tcp:\s*\[\d+\]|wwid\s+\S|create:\s*mpath\w*|mpath\w*\s*\(|qsan\s*\(|"
+    r"\[size=\S|\[(?:System|Network|Service)\](?:\s+\[Port\])?$|"
+    r"['‘`|]\s*['‘`-]+(?:\+-|\s+\d+:\d+:\d+:\d+)|"
+    r"(?:multipaths?|blacklist|defaults)\s*\{$|alias\s+\S+$|total\s+\d+$|"
+    r"(?:path_grouping_policy|path_checker|path_selector|rr_weight|no_path_retry|find_multipaths|failback)\s+\S)"
+)
+
+
+def is_technical(text):
+    """CLI commands, terminal output, config lines and paths must stay verbatim in English."""
+    t = " ".join(text.split())
+    if not t:
+        return False
+    if "=>" in t or ("dm-" in t and re.search(r"\([0-9a-f]{8,}\)", t, re.I)):
+        return True
+    if any(p.match(t) for p in (TECH_PROMPT, TECH_PERM, TECH_DOT_KV, TECH_ASSIGN, TECH_MULTIPATH)):
+        return True
+    if TECH_PATH_FILE.fullmatch(t):
+        return True
+    if TECH_SNAKE_ONLY.fullmatch(t) and ":" not in t:
+        return True
+    if re.search(r"iqn\.\d{4}-\d{2}\.", t) and not re.search(r"\b(?:is|are|the|this|that|will|shows?|means?)\b", t, re.I):
+        return True
+    return False
 
 
 def good_translation(src, out):
@@ -111,20 +144,29 @@ def split_text(t, limit):
 
 
 UA = {"User-Agent": "Mozilla/5.0"}
-DEAD = {}                   # engine whose limit is over -> when we noticed
+DEAD = {}                   # engine whose limit is over -> expiry timestamp
 DEAD_FOR = 3600
+DOWN_FOR = 300              # shorter cooldown for temporary 502/503/504 outages
+
+
+def _mark_dead(name, err):
+    code = getattr(getattr(err, "response", None), "status_code", None)
+    if is_exhausted(err):
+        DEAD[name] = time.time() + DEAD_FOR
+    elif code in (502, 503, 504):
+        DEAD[name] = time.time() + DOWN_FOR
 
 
 def is_exhausted(e):
-    """Limit over / key refused: this engine must not be asked again."""
+    """Limit over / key refused / endpoint removed: this engine must not be asked again."""
     code = getattr(getattr(e, "response", None), "status_code", None)
-    return (code in (401, 402, 403, 429, 456) or type(e).__name__ == "TooManyRequests"
+    return (code in (401, 402, 403, 404, 410, 429, 456) or type(e).__name__ == "TooManyRequests"
             or "USED ALL AVAILABLE" in str(e).upper())
 
 
 def dead_names():
     now = time.time()
-    return {n for n, at in list(DEAD.items()) if now - at < DEAD_FOR} | getattr(_deadline, "skip", set())
+    return {n for n, until in list(DEAD.items()) if now < until} | getattr(_deadline, "skip", set())
 _ms = {"tok": None, "exp": 0}
 _best = [0]
 
@@ -150,7 +192,7 @@ def eng_microsoft(texts, to="bn"):
         except Exception as e:
             if not (out and is_exhausted(e)):
                 raise
-            DEAD["Microsoft"] = time.time()
+            DEAD["Microsoft"] = time.time() + DEAD_FOR
             return out
         for t, item in zip(batch, r.json()):
             out[t] = item["translations"][0]["text"]
@@ -165,14 +207,14 @@ def _each(fn, texts, limit, to="bn", name=None):
         try:
             got = []
             for part in split_text(t, limit):
-                if (end and time.time() > end) or name in DEAD:
+                if (end and time.time() > end) or name in dead_names():
                     return
                 got.append(fn(part, to))
             if all(got):
                 out[t] = " ".join(got)
         except Exception as e:
-            if name and is_exhausted(e):
-                DEAD[name] = time.time()      # the other threads stop sending too
+            if name:
+                _mark_dead(name, e)      # the other threads stop sending too
             err.append(e)
 
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -282,10 +324,10 @@ def per_line(name, fn, limit):
 
 
 ENGINES = [
-    ("Microsoft", eng_microsoft),
     per_line("Google", g_gtx, 3500),
-    per_line("Google-2", g_deep, 4000),
     per_line("Google-3", g_chrome, 1500),
+    ("Microsoft", eng_microsoft),
+    per_line("Google-2", g_deep, 4000),
     per_line("Lingva", lingva, 800),
     per_line("MyMemory", mymemory, 450),
 ]
@@ -309,7 +351,7 @@ def live_engines(start=None):
 
 def translate_texts(texts, engines=None):
     """Try each free translator in turn; whatever one cannot translate goes to the next."""
-    unique = [t for t in dict.fromkeys(texts) if not BN.search(t) and not only_model_names(t)]
+    unique = [t for t in dict.fromkeys(texts) if not BN.search(t) and not only_model_names(t) and not is_technical(t)]
     result, used, errors = {}, [], {}
     eng = engines or ENGINES
     order = eng if engines else live_engines(getattr(_deadline, "slot", None))
@@ -323,8 +365,8 @@ def translate_texts(texts, engines=None):
         try:
             got = fn(remaining)
         except Exception as e:
-            if not engines and is_exhausted(e):
-                DEAD[name] = time.time()
+            if not engines:
+                _mark_dead(name, e)
             errors[name] = str(e)[:120]
             continue
         got = {k: v for k, v in got.items() if k in remaining and good_translation(k, v)}
@@ -352,8 +394,7 @@ def translate_plain(texts, to):
         try:
             out.update({k: v for k, v in fn(left, to).items() if v})
         except Exception as e:
-            if is_exhausted(e):
-                DEAD[name] = time.time()
+            _mark_dead(name, e)
             continue
     return out
 
@@ -439,8 +480,7 @@ def alternatives_from_engines(texts):
         try:
             got = fn(texts, "bn")
         except Exception as e:
-            if is_exhausted(e):
-                DEAD[name] = time.time()
+            _mark_dead(name, e)
             continue
         for t in texts:
             v = got.get(t)
@@ -449,7 +489,7 @@ def alternatives_from_engines(texts):
     return out
 
 
-LATIN = re.compile(r"([^\u0980-\u09FF\s]+(?:\s+[^\u0980-\u09FF\s]+)*)")
+LATIN = re.compile(r"([^\u0980-\u09FF\u0964\u0965\s]+(?:\s+[^\u0980-\u09FF\u0964\u0965\s]+)*)")
 
 
 def mix_html(text, bold):
@@ -483,6 +523,8 @@ def continues(prev, run):
         return False
     indent = run["rect"].x0 - prev["last_rect"].x0
     if not (abs(indent) < 3 or (prev["lines"] == 1 and LIST_START.match(prev["text"]) and 0 < indent < 40)):
+        return False
+    if only_model_names(prev["text"]) or only_model_names(run["text"]):
         return False
     # a short line that ends a sentence closes the paragraph
     return not (prev["last"].endswith((".", ":", ".”", '."')) and prev["last_rect"].x1 < run["rect"].x1 - size * 4)
@@ -534,16 +576,45 @@ def split_columns(cell, spans):
     return [(pymupdf.Rect(a, cell.y0, b, cell.y1), g) for a, b, g in zip(edges, edges[1:], groups)]
 
 
+def _split_span_by_cells(sp, cells, words):
+    """If a PDF merges text from two adjacent borderless cells into one span, split it by word position."""
+    sx0, sy0, sx1, sy1 = sp["bbox"]
+    cy = (sy0 + sy1) / 2
+    hits = [c for c in cells if c.y0 <= cy <= c.y1 and sx0 < c.x1 - 2 and sx1 > c.x0 + 2]
+    if len(hits) < 2:
+        return [sp]
+    mine_words = [w for w in words if w[0] >= sx0 - 1 and w[2] <= sx1 + 1 and w[1] < sy1 and w[3] > sy0]
+    if len(mine_words) < 2:
+        return [sp]
+    grouped = []
+    for w in sorted(mine_words, key=lambda x: x[0]):
+        wx, wy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        ci = next((i for i, c in enumerate(hits) if pymupdf.Point(wx, wy) in c), None)
+        if ci is None:
+            continue
+        if grouped and grouped[-1][0] == ci:
+            prev_t, prev_b = grouped[-1][1], grouped[-1][2]
+            grouped[-1] = (ci, prev_t + " " + w[4], (min(prev_b[0], w[0]), min(prev_b[1], w[1]), max(prev_b[2], w[2]), max(prev_b[3], w[3])))
+        else:
+            grouped.append((ci, w[4], (w[0], w[1], w[2], w[3])))
+    if len({g[0] for g in grouped}) < 2:
+        return [sp]
+    return [{**sp, "text": t, "bbox": b} for _, t, b in grouped]
+
+
 def table_blocks(page, name_cols, bold_fonts=frozenset()):
     """One paragraph per table cell, so whole sentences reach the translator.
     Columns that hold people's names are left exactly as they are."""
     pieces, areas = [], []
-    spans = [sp for b in page.get_text("dict")["blocks"] if b.get("type") == 0
-             for ln in b["lines"] if ln.get("dir", (1, 0))[0] > 0.99
-             for sp in ln["spans"] if sp["text"].strip()]
-    for table in page.find_tables().tables:
+    raw_spans = [sp for b in page.get_text("dict")["blocks"] if b.get("type") == 0
+                 for ln in b["lines"] if ln.get("dir", (1, 0))[0] > 0.99
+                 for sp in ln["spans"] if sp["text"].strip()]
+    tables = page.find_tables().tables
+    page_words = page.get_text("words") if tables else []
+    for table in tables:
         areas.append(pymupdf.Rect(table.bbox))
         cells = [pymupdf.Rect(c) for c in table.cells if c]
+        spans = [part for sp in raw_spans for part in _split_span_by_cells(sp, cells, page_words)]
         # get_textbox() per cell rereads the whole page (over a minute on big tables), so use the spans
         inside = [(c, [sp for sp in spans if pymupdf.Point((sp["bbox"][0] + sp["bbox"][2]) / 2,
                                                         (sp["bbox"][1] + sp["bbox"][3]) / 2) in c]) for c in cells]
@@ -734,7 +805,7 @@ def audit(source, out):
             for ln in blk.get("lines", []):
                 text = " ".join("".join(sp["text"] for sp in ln["spans"]).split())
                 if (ln["dir"][0] > 0.99 or abs(ln["dir"][1]) > 0.99) and \
-                        len(WORD.findall(re.sub(r"\S+@\S+|https?://\S+|www\.\S+", " ", text))) >= 4 and text in flat and not only_model_names(text):
+                        len(WORD.findall(re.sub(r"\S+@\S+|https?://\S+|www\.\S+", " ", text))) >= 4 and text in flat and not only_model_names(text) and not is_technical(label(text)[1]):
                     raise CheckFailed(f"Second check: page {i} e Ingreji theke geche: '{text[:60]}'")
         lost = numbers(old.get_text()) - numbers(new.get_text())
         if lost:
@@ -896,7 +967,7 @@ def translate_stage(pdf_bytes, engines=None, ocr=None, agent=True):
     doc, pages, _, _, every = prepare(pdf_bytes, ocr)
     doc.close()
     words = [label(b["text"])[1] for b in every
-             if not b.get("name") and re.search(r"[^\W\d_]{2}", label(b["text"])[1])]
+             if not b.get("name") and not is_technical(label(b["text"])[1]) and re.search(r"[^\W\d_]{2}", label(b["text"])[1])]
     mapping, used = translate_texts(words, engines)
     weak, tested = [], 0
     end = getattr(_deadline, "at", None)
@@ -915,9 +986,12 @@ def render_stage(pdf_bytes, texts, ocr=None):
             mapping[src] = transliterate(src)
         else:
             head, rest = label(src)
-            out_text = head + bn_digits(mapping.get(rest, rest))
-            if re.search(r"redundan", src, re.I):         # IT term the translators get wrong
-                out_text = out_text.replace("অপ্রয়োজনীয়", "রিডানড্যান্ট")
+            if is_technical(rest):
+                out_text = src
+            else:
+                out_text = head + bn_digits(mapping.get(rest, rest))
+                if re.search(r"redundan", src, re.I):         # IT term the translators get wrong
+                    out_text = out_text.replace("অপ্রয়োজনীয়", "রিডানড্যান্ট")
             mapping[src] = out_text
     archive = pymupdf.Archive(FONT_DIR)
     for page, blocks in zip(doc, pages):
@@ -1000,15 +1074,14 @@ FONT_FILES = ["NotoSansBengali-Regular.ttf", "NotoSansBengali-Bold.ttf", "NotoSa
 def _probe(item):
     name, fn = item
     t = time.time()
-    if name in DEAD and t - DEAD[name] < DEAD_FOR:
+    if name in DEAD and t < DEAD[name]:
         return {"name": name, "ok": False, "ms": 0, "error": "limit sesh"}
     try:
         got = fn(["Hello, how are you?"])
         txt = next(iter(got.values()), "")
         return {"name": name, "ok": bool(BN.search(txt)), "ms": int((time.time() - t) * 1000)}
     except Exception as e:
-        if is_exhausted(e):
-            DEAD[name] = time.time()
+        _mark_dead(name, e)
         return {"name": name, "ok": False, "ms": int((time.time() - t) * 1000), "error": str(e)[:100]}
 
 
