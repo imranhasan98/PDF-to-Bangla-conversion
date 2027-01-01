@@ -1,0 +1,6 @@
+{
+  "functions": {
+    "api/index.py": { "maxDuration": 60, "includeFiles": "fonts/**" }
+  },
+  "rewrites": [{ "source": "/api/(.*)", "destination": "/api/index" }]
+}
