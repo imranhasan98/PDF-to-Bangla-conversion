@@ -81,12 +81,23 @@ def numbers(text):
     return Counter(re.findall(r"\d+", text))
 
 
+def _is_brand_token(w):
+    return bool(re.search(r"[a-z][A-Z]|[A-Z]{2,}[a-z]|[a-z][A-Z].*", w)) or (w.isupper() and len(w) <= 4 and any(c.isalpha() for c in w))
+
+
 def only_model_names(text):
-    """'TrioNAS LX U400HA' is a list of product names: it correctly stays in English."""
+    """'TrioNAS LX U400HA', 'TrioNAS LX HA', 'vSphere ESXi 4/4.1/5.x/6.0' are product names."""
     words = text.split()
-    return any(re.search(r"\d", w) for w in words) and all(
-        re.search(r"\d", w) or sum(c.isupper() for c in w) >= 2 and (len(w) <= 3 or any(c.islower() for c in w))
-        for w in words)
+    if not words:
+        return False
+    has_digit = any(re.search(r"\d", w) for w in words)
+    has_camel_brand = any(re.search(r"[a-z][A-Z]|[A-Z]{2,}[a-z]", w) for w in words)
+    if has_digit:
+        return all(re.search(r"\d", w) or _is_brand_token(w) for w in words)
+    return has_camel_brand and all(_is_brand_token(w) for w in words)
+
+
+TOC_DOTS = re.compile(r"^(.*?[^\.\s])(\s*\.{5,}\s*)(\d+)\s*$")
 
 
 TECH_PROMPT = re.compile(r"^(?:\]#|#|\$)\s+(?:[a-z/]|-|\[)|^console>\s*", re.I)
@@ -95,6 +106,7 @@ TECH_DOT_KV = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\s*=")
 TECH_SNAKE_ONLY = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?:\s+(?:\"[^\"]*\"|\S+)){0,3}$")
 TECH_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*[A-Za-z0-9_./:-]+$")
 TECH_PATH_FILE = re.compile(r"^(?:/[\w./@*\"'=+-]+|[\w.-]+\.(?:rpm|conf|iscsi|gz|tar|sh|log|bin))$", re.I)
+TECH_SPEC = re.compile(r"^(?:(?:SAS|SATA|USB|PCIe|GbE|HDD|SSD)\s+)?\d+(?:\.\d+)?\s*(?:Gb/s|Gbps|MB/s|Mbps|KB/s|TB|GB|MB|KB|GHz|MHz)\.?$", re.I)
 TECH_MULTIPATH = re.compile(
     r"^(?:tcp:\s*\[\d+\]|wwid\s+\S|create:\s*mpath\w*|mpath\w*\s*\(|qsan\s*\(|"
     r"\[size=\S|\[(?:System|Network|Service)\](?:\s+\[Port\])?$|"
@@ -113,7 +125,7 @@ def is_technical(text):
         return True
     if any(p.match(t) for p in (TECH_PROMPT, TECH_PERM, TECH_DOT_KV, TECH_ASSIGN, TECH_MULTIPATH)):
         return True
-    if TECH_PATH_FILE.fullmatch(t):
+    if TECH_PATH_FILE.fullmatch(t) or TECH_SPEC.fullmatch(t):
         return True
     if TECH_SNAKE_ONLY.fullmatch(t) and ":" not in t:
         return True
@@ -150,10 +162,10 @@ DOWN_FOR = 300              # shorter cooldown for temporary 502/503/504 outages
 
 
 def _mark_dead(name, err):
-    code = getattr(getattr(err, "response", None), "status_code", None)
     if is_exhausted(err):
         DEAD[name] = time.time() + DEAD_FOR
-    elif code in (502, 503, 504):
+    elif (getattr(getattr(err, "response", None), "status_code", None) is not None
+          or isinstance(err, (requests.RequestException, RuntimeError, ValueError, TimeoutError, OSError))):
         DEAD[name] = time.time() + DOWN_FOR
 
 
@@ -164,9 +176,15 @@ def is_exhausted(e):
             or "USED ALL AVAILABLE" in str(e).upper())
 
 
-def dead_names():
+def global_dead_names():
+    """Engines unavailable across all pages (quota exhausted, removed, or errored out)."""
     now = time.time()
-    return {n for n, until in list(DEAD.items()) if now < until} | getattr(_deadline, "skip", set())
+    return {n for n, until in list(DEAD.items()) if now < until} | getattr(_deadline, "client_dead", set())
+
+
+def dead_names():
+    """All engines excluded from the current request (globally dead + already failed for this job)."""
+    return global_dead_names() | getattr(_deadline, "skip", set())
 _ms = {"tok": None, "exp": 0}
 _best = [0]
 
@@ -224,12 +242,27 @@ def _each(fn, texts, limit, to="bn", name=None):
     return out
 
 
-def g_gtx(t, to="bn"):
-    r = requests.get("https://translate.googleapis.com/translate_a/single",
-                     params={"client": "gtx", "sl": "auto", "tl": to, "dt": "t", "q": t},
-                     headers=UA, timeout=15)
-    r.raise_for_status()
-    return "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
+def _g_single(host, client):
+    def run(t, to="bn"):
+        r = requests.get(f"https://{host}/translate_a/single",
+                         params={"client": client, "sl": "auto", "tl": to, "dt": "t", "q": t},
+                         headers=UA, timeout=15)
+        r.raise_for_status()
+        return "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
+    return run
+
+
+g_gtx = _g_single("translate.googleapis.com", "gtx")
+
+
+def _mozhi(engine):
+    def run(t, to="bn"):
+        r = requests.get("https://mozhi.pussthecat.org/api/translate",
+                         params={"engine": engine, "from": "auto", "to": to, "text": t},
+                         headers=UA, timeout=15)
+        r.raise_for_status()
+        return r.json().get("translated-text", "")
+    return run
 
 
 def g_deep(t, to="bn"):
@@ -250,8 +283,11 @@ def lingva(t, to="bn"):
 
 
 def mymemory(t, to="bn"):
+    params = {"q": t, "langpair": f"Autodetect|{to}"}
+    if os.environ.get("MYMEMORY_EMAIL"):
+        params["de"] = os.environ["MYMEMORY_EMAIL"]
     r = requests.get("https://api.mymemory.translated.net/get",
-                     params={"q": t, "langpair": f"Autodetect|{to}"}, headers=UA, timeout=15)
+                     params=params, headers=UA, timeout=15)
     r.raise_for_status()
     d = r.json()
     if d.get("responseStatus") != 200:
@@ -325,11 +361,18 @@ def per_line(name, fn, limit):
 
 ENGINES = [
     per_line("Google", g_gtx, 3500),
+    per_line("DuckDuckGo", _mozhi("duckduckgo"), 800),
     per_line("Google-3", g_chrome, 1500),
+    per_line("Yandex", _mozhi("yandex"), 800),
+    per_line("MyMemory", mymemory, 450),
+    per_line("Google-4", _g_single("translate.googleapis.com", "at"), 3500),
+    per_line("Mozhi-Google", _mozhi("google"), 800),
+    per_line("Google-5", _g_single("translate.google.com", "gtx"), 3500),
+    per_line("Google-6", _g_single("clients1.google.com", "gtx"), 3500),
+    per_line("Google-7", _g_single("clients5.google.com", "gtx"), 3500),
     ("Microsoft", eng_microsoft),
     per_line("Google-2", g_deep, 4000),
     per_line("Lingva", lingva, 800),
-    per_line("MyMemory", mymemory, 450),
 ]
 # these join only when their key is set in the server's environment variables
 if os.environ.get("AZURE_TRANSLATOR_KEY"):
@@ -350,23 +393,44 @@ def live_engines(start=None):
 
 
 def translate_texts(texts, engines=None):
-    """Try each free translator in turn; whatever one cannot translate goes to the next."""
-    unique = [t for t in dict.fromkeys(texts) if not BN.search(t) and not only_model_names(t) and not is_technical(t)]
+    """Try each free translator at most once; failed APIs are never retried."""
+    toc_map = {}
+    unique = []
+    for t in dict.fromkeys(texts):
+        if BN.search(t) or only_model_names(t) or is_technical(t):
+            continue
+        m = TOC_DOTS.match(t)
+        if m:
+            title = m.group(1).strip()
+            toc_map[t] = (title, m.group(2), m.group(3))
+            if title and not BN.search(title) and not only_model_names(title) and not is_technical(title):
+                if title not in unique:
+                    unique.append(title)
+        elif t not in unique:
+            unique.append(t)
+    if not unique:
+        return {k: f"{title}{dots}{pg}" for k, (title, dots, pg) in toc_map.items()}, []
     result, used, errors = {}, [], {}
+    tried = getattr(_deadline, "tried", set())
+    failed = getattr(_deadline, "failed", set())
     eng = engines or ENGINES
     order = eng if engines else live_engines(getattr(_deadline, "slot", None))
+    if not engines and not order:
+        raise CheckFailed("Notun kono free API baki nai (sob API age barto hoyeche).")
     remaining = unique
     end = getattr(_deadline, "at", None)
-    for name, fn in list(order) * 2:          # second round = automatic repair
+    for name, fn in list(order):
         if not remaining or (end and time.time() > end):
             break
         if not engines and name in dead_names():
             continue
+        tried.add(name)
         try:
             got = fn(remaining)
         except Exception as e:
             if not engines:
                 _mark_dead(name, e)
+            failed.add(name)
             errors[name] = str(e)[:120]
             continue
         got = {k: v for k, v in got.items() if k in remaining and good_translation(k, v)}
@@ -376,11 +440,17 @@ def translate_texts(texts, engines=None):
                 used.append(name)
             if not engines:
                 _best[0] = [n for n, _ in ENGINES].index(name)
-        remaining = [t for t in remaining if t not in result]
+        next_remaining = [t for t in remaining if t not in result]
+        if next_remaining:
+            failed.add(name)
+        remaining = next_remaining
+    _deadline.tried, _deadline.failed, _deadline.used = tried, failed, list(used)
     if remaining:
         why = "; ".join(f"{k}: {v}" for k, v in errors.items()) or "onubad thik hoy nai"
         raise CheckFailed(f"Kono free translator kaj korche na ba vul dicche ({len(remaining)} ta line, "
                           f"jemon '{remaining[0][:60]}'). {why}")
+    for orig, (title, dots, pg) in toc_map.items():
+        result[orig] = f"{result.get(title, title)}{dots}{pg}"
     return result, used
 
 
@@ -394,7 +464,8 @@ def translate_plain(texts, to):
         try:
             out.update({k: v for k, v in fn(left, to).items() if v})
         except Exception as e:
-            _mark_dead(name, e)
+            if is_exhausted(e):
+                _mark_dead(name, e)
             continue
     return out
 
@@ -474,13 +545,17 @@ def meaning_agent(pairs, to_en, alternatives):
 def alternatives_from_engines(texts):
     out = {t: [] for t in texts}
     end = getattr(_deadline, "at", None)
+    already_used = set(getattr(_deadline, "used", ()))
     for name, fn in live_engines():
+        if name in already_used:
+            continue
         if end and time.time() > end:
             break
         try:
             got = fn(texts, "bn")
         except Exception as e:
-            _mark_dead(name, e)
+            if is_exhausted(e):
+                _mark_dead(name, e)
             continue
         for t in texts:
             v = got.get(t)
@@ -1120,22 +1195,40 @@ def _guard(work):
     if not f or not f.filename:
         return jsonify({"error": "Kono PDF file dewa hoy nai."}), 400
     _deadline.at = time.time() + TIME_BUDGET
-    _deadline.skip = set(_json_field("dead") or [])
+    _deadline.client_dead = set(_json_field("dead") or [])
+    _deadline.skip = set(_json_field("skip") or [])
+    _deadline.tried = set()
+    _deadline.failed = set()
+    _deadline.used = []
     slot = request.form.get("slot", "")
     _deadline.slot = int(slot) if slot.isdigit() else None
     try:
         return work(f.read())
     except CheckFailed as e:
-        dead = dead_names()
-        return jsonify({"error": str(e), "dead": sorted(dead),
-                        "allDead": all(n in dead for n, _ in ENGINES)}), 422
+        g_dead = global_dead_names()
+        tried = set(getattr(_deadline, "tried", ()))
+        failed = set(getattr(_deadline, "failed", ()))
+        skip_all = dead_names() | tried | failed
+        return jsonify({
+            "error": str(e),
+            "dead": sorted(g_dead),
+            "tried": sorted(tried),
+            "failed": sorted(failed),
+            "allDead": all(n in g_dead for n, _ in ENGINES),
+            "allSkipped": all(n in skip_all for n, _ in ENGINES),
+        }), 422
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": f"Convert korte somossa hoyeche: {e}"}), 500
     finally:
         _deadline.at = None
-        _deadline.skip, _deadline.slot = set(), None
+        _deadline.client_dead = set()
+        _deadline.skip = set()
+        _deadline.tried = set()
+        _deadline.failed = set()
+        _deadline.used = []
+        _deadline.slot = None
 
 
 def _pdf_response(out, used=()):
@@ -1158,8 +1251,15 @@ def translate_route():
     def work(data):
         mapping, used, weak, tested = translate_stage(data, ocr=_json_field("ocr"),
                                                      agent=request.form.get("agent") != "0")
-        resp = jsonify({"texts": mapping, "used": used, "weak": len(weak), "tested": tested,
-                        "dead": sorted(dead_names())})
+        resp = jsonify({
+            "texts": mapping,
+            "used": used,
+            "weak": len(weak),
+            "tested": tested,
+            "dead": sorted(global_dead_names()),
+            "tried": sorted(getattr(_deadline, "tried", ())),
+            "failed": sorted(getattr(_deadline, "failed", ())),
+        })
         resp.headers["Cache-Control"] = "no-store"
         return resp
     return _guard(work)
