@@ -158,15 +158,39 @@ def split_text(t, limit):
 UA = {"User-Agent": "Mozilla/5.0"}
 DEAD = {}                   # engine whose limit is over -> expiry timestamp
 DEAD_FOR = 3600
-DOWN_FOR = 300              # shorter cooldown for temporary 502/503/504 outages
+RATE_FOR = 120              # HTTP 429 rate limits are usually temporary, not an hour-long ban
+DOWN_FOR = 60               # shorter cooldown for temporary 502/503/504 outages
 
 
 def _mark_dead(name, err):
-    if is_exhausted(err):
+    code = getattr(getattr(err, "response", None), "status_code", None)
+    if code in (401, 402, 403, 404, 410, 456) or "USED ALL AVAILABLE" in str(err).upper():
         DEAD[name] = time.time() + DEAD_FOR
-    elif (getattr(getattr(err, "response", None), "status_code", None) is not None
+    elif code == 429 or type(err).__name__ == "TooManyRequests":
+        DEAD[name] = time.time() + RATE_FOR
+    elif (code is not None
           or isinstance(err, (requests.RequestException, RuntimeError, ValueError, TimeoutError, OSError))):
         DEAD[name] = time.time() + DOWN_FOR
+
+
+def dead_ttls():
+    """Remaining cooldown seconds for every currently dead/cooling engine."""
+    now = time.time()
+    out = {}
+    for n, until in list(DEAD.items()):
+        if now < until:
+            out[n] = max(1, int(until - now))
+    for n in getattr(_deadline, "client_dead", set()):
+        out.setdefault(n, DOWN_FOR)
+    return out
+
+
+def clear_temp_dead():
+    """Clear temporary outage / rate-limit cooldowns on explicit fresh retry."""
+    now = time.time()
+    for n, until in list(DEAD.items()):
+        if until - now <= RATE_FOR + 10:
+            DEAD.pop(n, None)
 
 
 def is_exhausted(e):
@@ -392,8 +416,9 @@ def live_engines(start=None):
     return alive
 
 
-def translate_texts(texts, engines=None):
-    """Try each free translator at most once; failed APIs are never retried."""
+def translate_texts(texts, engines=None, partial=None):
+    """Try each free translator at most once; failed APIs are never retried.
+    Reuse validated partial translations from an earlier incomplete attempt if given."""
     toc_map = {}
     unique = []
     for t in dict.fromkeys(texts):
@@ -411,13 +436,16 @@ def translate_texts(texts, engines=None):
     if not unique:
         return {k: f"{title}{dots}{pg}" for k, (title, dots, pg) in toc_map.items()}, []
     result, used, errors = {}, [], {}
+    if isinstance(partial, dict):
+        result.update({k: v for k, v in partial.items() if k in unique and isinstance(v, str) and good_translation(k, v)})
     tried = getattr(_deadline, "tried", set())
     failed = getattr(_deadline, "failed", set())
     eng = engines or ENGINES
     order = eng if engines else live_engines(getattr(_deadline, "slot", None))
-    if not engines and not order:
+    remaining = [t for t in unique if t not in result]
+    if remaining and not engines and not order:
+        _deadline.partial = dict(result)
         raise CheckFailed("Notun kono free API baki nai (sob API age barto hoyeche).")
-    remaining = unique
     end = getattr(_deadline, "at", None)
     for name, fn in list(order):
         if not remaining or (end and time.time() > end):
@@ -441,14 +469,17 @@ def translate_texts(texts, engines=None):
             if not engines:
                 _best[0] = [n for n, _ in ENGINES].index(name)
         next_remaining = [t for t in remaining if t not in result]
-        if next_remaining:
+        timed_out = bool(end and time.time() > end)
+        if next_remaining and not (got and timed_out):
             failed.add(name)
         remaining = next_remaining
     _deadline.tried, _deadline.failed, _deadline.used = tried, failed, list(used)
     if remaining:
+        _deadline.partial = dict(result)
         why = "; ".join(f"{k}: {v}" for k, v in errors.items()) or "onubad thik hoy nai"
         raise CheckFailed(f"Kono free translator kaj korche na ba vul dicche ({len(remaining)} ta line, "
                           f"jemon '{remaining[0][:60]}'). {why}")
+    _deadline.partial = {}
     for orig, (title, dots, pg) in toc_map.items():
         result[orig] = f"{result.get(title, title)}{dots}{pg}"
     return result, used
@@ -743,9 +774,24 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
         below = [o["rect"].y0 for o in pieces[i + 1:] if o["cell"] == cell]
         first = not any(o["cell"] == cell for o in pieces[:i])   # the first one may start at the cell top
         up, down = pc["size"] * 0.2, 0   # stay inside the cell, or letters cross the border lines
-        pc["box"] = pymupdf.Rect(r.x0, cell.y0 - up if first else r.y0 - 1, cell.x1 - 1,
-                                 below[0] if below else cell.y1 + down)
+        box = pymupdf.Rect(r.x0, cell.y0 - up if first else r.y0 - 1, cell.x1 - 1,
+                           below[0] if below else cell.y1 + down)
+        pc["box"] = _safe_box(box, r, page.rect)
     return pieces, areas
+
+
+def _safe_box(box, fallback, page_rect=None):
+    """Ensure a layout box is normalized and non-empty so insert_htmlbox never crashes on inverted rects."""
+    r = pymupdf.Rect(box)
+    if r.x1 <= r.x0 + 2 or r.y1 <= r.y0 + 2:
+        f = pymupdf.Rect(fallback)
+        r = pymupdf.Rect(f.x0, f.y0 - 1, max(f.x1 + 2, f.x0 + 8), max(f.y1 + 2, f.y0 + 8))
+    if page_rect is not None:
+        r.x0 = max(0, min(r.x0, page_rect.x1 - 4))
+        r.y0 = max(0, min(r.y0, page_rect.y1 - 4))
+        r.x1 = max(r.x0 + 2, min(r.x1, page_rect.x1 - 1))
+        r.y1 = max(r.y0 + 2, min(r.y1, page_rect.y1 - 1))
+    return r
 
 
 def get_blocks(page, name_cols=None):
@@ -889,6 +935,7 @@ def get_blocks(page, name_cols=None):
             pc["box"].x0 = max(pc["box"].x0, frame.x0 + 6)
             pc["box"].x1 = min(pc["box"].x1, frame.x1 - 6)
             pc["box"].y1 = min(pc["box"].y1, frame.y1 - 4)
+        pc["box"] = _safe_box(pc["box"], r, page.rect)
     return out + cells
 
 
@@ -1081,17 +1128,21 @@ def prepare(pdf_bytes, ocr=None):
     return doc, pages, links, images, every
 
 
-def translate_stage(pdf_bytes, engines=None, ocr=None, agent=True):
+def translate_stage(pdf_bytes, engines=None, ocr=None, agent=True, partial=None):
     """Stage 1: find the texts, translate them, let the meaning agent check them."""
     doc, pages, _, _, every = prepare(pdf_bytes, ocr)
     doc.close()
     words = [label(b["text"])[1] for b in every
              if not b.get("name") and not is_technical(label(b["text"])[1]) and re.search(r"[^\W\d_]{2}", label(b["text"])[1])]
-    mapping, used = translate_texts(words, engines)
+    mapping, used = translate_texts(words, engines, partial=partial)
     weak, tested = [], 0
     end = getattr(_deadline, "at", None)
     if engines is None and agent and mapping and not (end and time.time() > end - 8):
-        mapping, weak, tested = meaning_agent(mapping, lambda xs: translate_plain(xs, "en"), alternatives_from_engines)
+        try:
+            mapping, weak, tested = meaning_agent(mapping, lambda xs: translate_plain(xs, "en"), alternatives_from_engines)
+        except CheckFailed:
+            _deadline.partial = {}
+            raise
     return mapping, used, weak, tested
 
 
@@ -1167,31 +1218,40 @@ def render_stage(pdf_bytes, texts, ocr=None):
                     t_title, t_num = rendered_text.strip(), bn_digits(toc_src.group(3).strip())
                 bx = b["box"]
                 num_w = max(b["size"] * 3.0, 26)
-                t_box = pymupdf.Rect(bx.x0, bx.y0, bx.x1 - num_w - 4, bx.y1)
-                n_box = pymupdf.Rect(bx.x1 - num_w, bx.y0, bx.x1, bx.y1)
-                css_n = css.replace(f"text-align:{b['align']};", "text-align:right;")
-                css_t = css.replace(f"text-align:{b['align']};", "text-align:left;")
-                sp1, _ = page.insert_htmlbox(t_box, f"<p>{mix_html(t_title, b['bold'])}</p>",
-                                             css=css_t, archive=archive, scale_low=0)
-                sp2, _ = page.insert_htmlbox(n_box, f"<p>{mix_html(t_num, b['bold'])}</p>",
-                                             css=css_n, archive=archive, scale_low=0)
-                if sp1 < 0 or sp2 < 0:
-                    raise CheckFailed(f"Output check failed: lekha bosano jay nai: '{b['text'][:60]}'")
-                t_words = [w for w in page.get_text("words") if pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in t_box]
-                n_words = [w for w in page.get_text("words") if pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in n_box]
-                if t_words and n_words:
-                    dot_x0 = max(w[2] for w in t_words) + 4
-                    dot_x1 = min(w[0] for w in n_words) - 4
-                    dot_y = max(w[3] for w in n_words) - b["size"] * 0.25
-                    if dot_x1 > dot_x0 + 4:
-                        page.draw_line((dot_x0, dot_y), (dot_x1, dot_y),
-                                       color=(r / 255, g / 255, bl / 255), width=0.65, dashes="[1 2.2] 0")
-                continue
+                if bx.width > num_w + 14:
+                    t_box = pymupdf.Rect(bx.x0, bx.y0, bx.x1 - num_w - 4, bx.y1)
+                    n_box = pymupdf.Rect(bx.x1 - num_w, bx.y0, bx.x1, bx.y1)
+                    css_n = css.replace(f"text-align:{b['align']};", "text-align:right;")
+                    css_t = css.replace(f"text-align:{b['align']};", "text-align:left;")
+                    sp1, _ = page.insert_htmlbox(t_box, f"<p>{mix_html(t_title, b['bold'])}</p>",
+                                                 css=css_t, archive=archive, scale_low=0)
+                    sp2, _ = page.insert_htmlbox(n_box, f"<p>{mix_html(t_num, b['bold'])}</p>",
+                                                 css=css_n, archive=archive, scale_low=0)
+                    if sp1 < 0 or sp2 < 0:
+                        raise CheckFailed(f"Output check failed: lekha bosano jay nai: '{b['text'][:60]}'")
+                    t_words = [w for w in page.get_text("words") if pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in t_box]
+                    n_words = [w for w in page.get_text("words") if pymupdf.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in n_box]
+                    if t_words and n_words:
+                        dot_x0 = max(w[2] for w in t_words) + 4
+                        dot_x1 = min(w[0] for w in n_words) - 4
+                        dot_y = max(w[3] for w in n_words) - b["size"] * 0.25
+                        if dot_x1 > dot_x0 + 4:
+                            page.draw_line((dot_x0, dot_y), (dot_x1, dot_y),
+                                           color=(r / 255, g / 255, bl / 255), width=0.65, dashes="[1 2.2] 0")
+                    continue
+            html_body = f"<p>{mix_html(rendered_text, b['bold']).replace(chr(10), '<br>')}</p>"
             spare, _ = page.insert_htmlbox(
-                b["box"],
-                f"<p>{mix_html(rendered_text, b['bold']).replace(chr(10), '<br>')}</p>",
-                css=css, archive=archive, scale_low=0, rotate=b["rotate"],
+                b["box"], html_body, css=css, archive=archive, scale_low=0, rotate=b["rotate"],
             )
+            if spare < 0 and not b["rotate"]:
+                grow_box = _safe_box(
+                    pymupdf.Rect(b["box"].x0, b["box"].y0 - 2, b["box"].x1 + 2,
+                                 b["box"].y1 + max(b["size"] * 0.6, 4)),
+                    b["rect"], page.rect
+                )
+                spare, _ = page.insert_htmlbox(
+                    grow_box, html_body, css=css, archive=archive, scale_low=0, rotate=b["rotate"],
+                )
             if spare < 0:
                 raise CheckFailed(f"Output check failed: lekha bosano jay nai: '{b['text'][:60]}'")
         kept = [pymupdf.Rect(x["from"]) for x in page.get_links()]
@@ -1268,12 +1328,15 @@ def _guard(work):
     f = request.files.get("pdf")
     if not f or not f.filename:
         return jsonify({"error": "Kono PDF file dewa hoy nai."}), 400
+    if request.form.get("fresh") == "1":
+        clear_temp_dead()
     _deadline.at = time.time() + TIME_BUDGET
     _deadline.client_dead = set(_json_field("dead") or [])
     _deadline.skip = set(_json_field("skip") or [])
     _deadline.tried = set()
     _deadline.failed = set()
     _deadline.used = []
+    _deadline.partial = {}
     slot = request.form.get("slot", "")
     _deadline.slot = int(slot) if slot.isdigit() else None
     try:
@@ -1286,8 +1349,10 @@ def _guard(work):
         return jsonify({
             "error": str(e),
             "dead": sorted(g_dead),
+            "deadTtl": dead_ttls(),
             "tried": sorted(tried),
             "failed": sorted(failed),
+            "partial": getattr(_deadline, "partial", {}),
             "allDead": all(n in g_dead for n, _ in ENGINES),
             "allSkipped": all(n in skip_all for n, _ in ENGINES),
         }), 422
@@ -1302,6 +1367,7 @@ def _guard(work):
         _deadline.tried = set()
         _deadline.failed = set()
         _deadline.used = []
+        _deadline.partial = {}
         _deadline.slot = None
 
 
@@ -1323,14 +1389,19 @@ def images_route():
 def translate_route():
     """Stage 1 (own 60 s): translate + meaning agent."""
     def work(data):
-        mapping, used, weak, tested = translate_stage(data, ocr=_json_field("ocr"),
-                                                     agent=request.form.get("agent") != "0")
+        partial = _json_field("partial")
+        mapping, used, weak, tested = translate_stage(
+            data, ocr=_json_field("ocr"),
+            agent=request.form.get("agent") != "0",
+            partial=partial if isinstance(partial, dict) else None,
+        )
         resp = jsonify({
             "texts": mapping,
             "used": used,
             "weak": len(weak),
             "tested": tested,
             "dead": sorted(global_dead_names()),
+            "deadTtl": dead_ttls(),
             "tried": sorted(getattr(_deadline, "tried", ())),
             "failed": sorted(getattr(_deadline, "failed", ())),
         })

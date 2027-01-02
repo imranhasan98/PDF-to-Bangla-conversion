@@ -537,3 +537,83 @@ def test_toc_dot_leader_aligns_page_numbers_on_right():
     num_words = [w for w in od[0].get_text("words") if w[4] in ("৩", "১৪")]
     assert len(num_words) == 2
     assert abs(num_words[0][2] - num_words[1][2]) < 3
+
+
+def test_partial_translations_are_returned_and_reused_on_retry(monkeypatch):
+    import json
+    d = pymupdf.open()
+    p = d.new_page()
+    p.insert_textbox(pymupdf.Rect(50, 50, 545, 90), "First heading line", fontsize=16)
+    p.insert_textbox(pymupdf.Rect(50, 120, 545, 160), "Second body sentence here.", fontsize=12)
+    pdf = d.tobytes()
+
+    seen = []
+
+    def first_eng(texts):
+        return {texts[0]: "প্রথম শিরোনাম"}
+
+    def second_eng(texts):
+        seen.extend(texts)
+        return {t: "দ্বিতীয় বাক্য এখানে।" for t in texts}
+
+    monkeypatch.setattr(app_mod, "DEAD", {})
+    monkeypatch.setattr(app_mod, "ENGINES", [("First", first_eng)])
+    c = app_mod.app.test_client()
+    r1 = c.post("/api/translate", data={"pdf": (io.BytesIO(pdf), "a.pdf")})
+    j1 = r1.get_json()
+    assert r1.status_code == 422
+    assert j1["partial"] == {"First heading line": "প্রথম শিরোনাম"}
+
+    monkeypatch.setattr(app_mod, "ENGINES", [("Second", second_eng)])
+    r2 = c.post("/api/translate", data={
+        "pdf": (io.BytesIO(pdf), "a.pdf"),
+        "partial": json.dumps(j1["partial"]),
+    })
+    j2 = r2.get_json()
+    assert r2.status_code == 200
+    assert seen == ["Second body sentence here."]
+    assert j2["texts"]["First heading line"] == "প্রথম শিরোনাম"
+    assert j2["texts"]["Second body sentence here."] == "দ্বিতীয় বাক্য এখানে।"
+
+
+def test_fresh_retry_clears_temporary_and_rate_limit_but_keeps_hard_dead(monkeypatch):
+    class Resp:
+        def __init__(self, code):
+            self.status_code = code
+
+    class Err(Exception):
+        def __init__(self, code):
+            self.response = Resp(code)
+
+    monkeypatch.setattr(app_mod, "DEAD", {})
+    app_mod._mark_dead("Hard404", Err(404))
+    app_mod._mark_dead("Rate429", Err(429))
+    app_mod._mark_dead("Temp503", Err(503))
+
+    assert {"Hard404", "Rate429", "Temp503"} <= app_mod.dead_names()
+    assert app_mod.DEAD["Hard404"] > app_mod.DEAD["Rate429"] > app_mod.DEAD["Temp503"]
+
+    ttls = app_mod.dead_ttls()
+    assert ttls["Hard404"] > app_mod.RATE_FOR
+    assert ttls["Temp503"] <= app_mod.DOWN_FOR
+
+    monkeypatch.setattr(app_mod, "ENGINES", [("Temp503", fake)])
+    c = app_mod.app.test_client()
+    pdf = sample_pdf(1)
+    r = c.post("/api/translate", data={"pdf": (io.BytesIO(pdf), "a.pdf"), "fresh": "1"})
+    assert r.status_code == 200
+    assert "Hard404" in app_mod.dead_names()
+    assert "Rate429" not in app_mod.dead_names()
+    assert "Temp503" not in app_mod.dead_names()
+
+
+def test_safe_box_recovers_from_inverted_or_collapsed_rects():
+    page_rect = pymupdf.Rect(0, 0, 595, 842)
+    fallback = pymupdf.Rect(50, 100, 150, 120)
+    fixed = app_mod._safe_box(pymupdf.Rect(100, 100, 90, 95), fallback, page_rect)
+    assert fixed.width > 2 and fixed.height > 2
+    assert fixed in page_rect
+    # valid box stays untouched (e.g. header clamped above a horizontal line)
+    valid = pymupdf.Rect(56, 35, 300, 54)
+    assert app_mod._safe_box(valid, fallback, page_rect) == valid
+

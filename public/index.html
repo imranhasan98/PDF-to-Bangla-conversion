@@ -142,6 +142,8 @@
   .bigdl:empty::before{content:"বাংলা PDF ডাউনলোড করুন";display:block;padding:22px 16px;font-size:1.3rem;font-weight:600;text-align:center;border-radius:16px;background:#e5e7eb;color:#6b7280}
   @media(min-width:901px){.layout .pane{min-height:62vh}}
   .bigdl a.dl{display:block;width:100%;padding:22px 16px;font-size:1.3rem;border-radius:16px;animation:pop .5s ease both;box-shadow:0 14px 34px rgba(22,163,74,.4)}
+  .bigdl button.dlmix{display:block;width:100%;padding:18px 16px;font-size:1.08rem;border-radius:16px;background:linear-gradient(135deg,#d97706,#f59e0b);box-shadow:0 12px 28px rgba(217,119,6,.32);animation:pop .45s ease both}
+  .bigdl .dlhint{margin-top:8px;font-size:.8rem;color:var(--soft);text-align:center}
   @keyframes pop{from{transform:scale(.94);opacity:0}to{transform:none;opacity:1}}
   @media(min-width:901px){
     .bigdl{position:sticky;bottom:12px;z-index:5}
@@ -246,8 +248,37 @@ let lim = PARALLEL, okStreak = 0;           // how many jobs may run at once: dr
 function slowDown() { okStreak = 0; lim = Math.max(1, lim - 1); }
 function speedUp() { if (++okStreak >= 4 && lim < PARALLEL) { lim++; okStreak = 0; } }
 let srcInfo = [];
-const dead = new Set();                     // limit over: never sent to again (until reload)
+const dead = new Map();                     // engine -> expiry timestamp (ms); temporary outages expire instead of sticking forever
+const HARD_DEAD_SEC = 300;                  // TTL above this is treated as hard exhaustion (404/401/403/quota)
+const MAX_AUTO_CYCLES = 2;                  // fresh full-API passes after all APIs were tried once
 let allDead = false;
+function pruneDead() {
+  const now = Date.now();
+  for (const [n, exp] of dead) if (exp <= now) dead.delete(n);
+}
+function recordDead(names, ttls) {
+  const now = Date.now();
+  for (const n of names || []) {
+    const sec = ttls && ttls[n] > 0 ? ttls[n] : 60;
+    const exp = now + sec * 1000;
+    if (exp > (dead.get(n) || 0)) dead.set(n, exp);
+  }
+}
+function liveDeadList() {
+  pruneDead();
+  return [...dead.keys()];
+}
+function clearTempDead() {
+  const now = Date.now();
+  for (const [n, exp] of dead) if (exp - now <= HARD_DEAD_SEC * 1000) dead.delete(n);
+  allDead = false;
+}
+function hasTempDead() {
+  pruneDead();
+  const now = Date.now();
+  for (const exp of dead.values()) if (exp - now <= HARD_DEAD_SEC * 1000) return true;
+  return dead.size === 0;
+}
 let st = [], labels = [], allPages = 0, picked = new Set();
 function compress(set) {
   const a = [...set].sort((x, y) => x - y), out = [];
@@ -369,9 +400,11 @@ async function post(url, bytes, extra) {
   const res = await fetch(url, { method: 'POST', body: fd });
   if (!res.ok) {
     let m = 'সার্ভার এরর ' + res.status, j = {};
-    try { j = await res.json(); m = j.error || m; (j.dead || []).forEach(n => dead.add(n)); if (j.allDead) allDead = true; } catch (e) {}
+    try { j = await res.json(); m = j.error || m; recordDead(j.dead, j.deadTtl); if (j.allDead) allDead = true; } catch (e) {}
     const err = new Error(m);
-    err.dead = j.dead || []; err.tried = j.tried || []; err.failed = j.failed || [];
+    err.status = res.status;
+    err.dead = j.dead || []; err.deadTtl = j.deadTtl || {}; err.tried = j.tried || []; err.failed = j.failed || [];
+    err.partial = j.partial || null;
     err.allDead = !!j.allDead; err.allSkipped = !!j.allSkipped;
     throw err;
   }
@@ -385,13 +418,19 @@ async function runJob(job) {
       for (let p = job.a; p < job.b; p++) queue.push({ a: p, b: p + 1, skip: [...(job.skip || [])] });
       return;
     }
-    failed.push({ a: job.a, b: job.b, err: 'পৃষ্ঠাটি ৪ MB এর বেশি বড়', skip: [...(job.skip || [])], noNewApi: true });
+    failed.push({ a: job.a, b: job.b, err: 'পৃষ্ঠাটি ৪ MB এর বেশি বড়', skip: [...(job.skip || [])], permanent: true });
     return;
   }
   const skip = new Set(job.skip || []);
-  let lastErr = '', ocr = null, noNewApi = false;
+  let partial = { ...(job.partial || {}) };
+  let ocr = job.ocr !== undefined ? job.ocr : null;
+  let cycles = job.cycles || 0;
+  let freshNext = !!job.fresh;
+  let cachedTexts = job.cachedTexts || null;
+  let cachedUsed = job.cachedUsed || [];
+  let lastErr = '', cyclesDone = false, cooled = false;
   for (let t = 0; t < 2 && !stopFlag && !allDead; t++) {
-    let stepUsed = [];
+    let stepUsed = cachedUsed.slice(), stage = 'translate';
     try {
       if ($('ocr').checked && ocr === null) {       // text inside pictures (best effort)
         try {
@@ -403,33 +442,84 @@ async function runJob(job) {
           ocr = []; ocrFail = true;
           if (ocrWorker) { try { ocrWorker.terminate(); } catch (x) {} ocrWorker = null; }   // stuck: start fresh next time
         }
+        job.ocr = ocr;
       }
       const extra = { ocr: JSON.stringify(ocr || []) };
-      // step 1: translate + meaning agent (own time budget); never reuse APIs that already failed for this job
-      const r1 = await (await post('/api/translate', bytes, { ...extra, slot: job.a + t,
-        dead: JSON.stringify([...dead]), skip: JSON.stringify([...skip]), agent: total > 100 ? '0' : '1' })).json();
-      (r1.dead || []).forEach(n => dead.add(n));
-      (r1.failed || []).forEach(n => skip.add(n));
-      stepUsed = r1.used || [];
-      reviewN += r1.weak || 0; checkedN += r1.tested || 0;
-      stepUsed.forEach(e => engines.add(e));
+      if (!cachedTexts) {
+        // step 1: translate + meaning agent (own time budget); prefer fresh APIs and reuse partial progress
+        const reqExtra = {
+          ...extra, slot: job.a + t + cycles * 3,
+          dead: JSON.stringify(liveDeadList()), skip: JSON.stringify([...skip]),
+          agent: total > 100 ? '0' : '1'
+        };
+        if (Object.keys(partial).length) reqExtra.partial = JSON.stringify(partial);
+        if (freshNext) { reqExtra.fresh = '1'; freshNext = false; }
+        const r1 = await (await post('/api/translate', bytes, reqExtra)).json();
+        recordDead(r1.dead, r1.deadTtl);
+        (r1.failed || []).forEach(n => skip.add(n));
+        stepUsed = r1.used || [];
+        reviewN += r1.weak || 0; checkedN += r1.tested || 0;
+        stepUsed.forEach(e => engines.add(e));
+        cachedTexts = r1.texts;
+        cachedUsed = stepUsed;
+        job.cachedTexts = cachedTexts;
+        job.cachedUsed = cachedUsed;
+      }
       // step 2: build the PDF + page / second / design checkers (own time budget)
-      const res = await post('/api/render', bytes, { ...extra, texts: JSON.stringify(r1.texts) });
+      stage = 'render';
+      const res = await post('/api/render', bytes, { ...extra, texts: JSON.stringify(cachedTexts) });
       done[job.a] = { a: job.a, b: job.b, bytes: new Uint8Array(await res.arrayBuffer()), doc: null };
       pagesDone += job.b - job.a; setSt(job.a, job.b, 'done'); speedUp();
       if (cur >= job.a + 1 && cur <= job.b) show(cur);
       return;
     } catch (e) {
       lastErr = e.message;
-      (e.tried || []).forEach(n => skip.add(n));
-      (e.failed || []).forEach(n => skip.add(n));
-      stepUsed.forEach(n => skip.add(n));          // render failed after translate -> next retry must use new API(s)
+      const isTransient = !e.status || e.status >= 500;
+      const isContentCheck = stage === 'render' && e.status === 422 &&
+        /Ingreji|sonkhya|no Bangla/i.test(lastErr);
+      const isMeaningCheck = stage === 'translate' && /Meaning check/i.test(lastErr);
+      if (stage === 'render' && isTransient) {
+        // server/network hiccup during render: keep cached translation and do NOT ban working API
+      } else {
+        if (e.partial && typeof e.partial === 'object') {
+          partial = { ...partial, ...e.partial };
+          job.partial = partial;
+        }
+        (e.tried || []).forEach(n => skip.add(n));
+        (e.failed || []).forEach(n => skip.add(n));
+        if (isMeaningCheck) {
+          partial = {}; job.partial = {};
+        }
+        if (stage === 'render') {
+          cachedTexts = null; cachedUsed = [];
+          job.cachedTexts = null; job.cachedUsed = [];
+          if (isContentCheck) {
+            stepUsed.forEach(n => skip.add(n));     // bad translation caught by checker -> try a new API
+            partial = {}; job.partial = {};
+          }
+        }
+      }
       job.skip = [...skip];
-      if (e.allSkipped) { noNewApi = true; break; }
+      if (e.allSkipped) {
+        if (cycles < MAX_AUTO_CYCLES) {
+          cycles++; skip.clear(); job.skip = []; job.cycles = cycles; job.fresh = true; cooled = true;
+          break;                                    // pause in pump(), then start a fresh cycle with all APIs
+        }
+        cyclesDone = true;
+        break;
+      }
       slowDown(); await sleep(1500);
     }
   }
-  if (!stopFlag) { failed.push({ a: job.a, b: job.b, err: lastErr, skip: [...skip], noNewApi }); setSt(job.a, job.b, 'fail'); }
+  if (!stopFlag) {
+    failed.push({
+      a: job.a, b: job.b, err: lastErr,
+      skip: [...skip], partial, ocr, cycles,
+      fresh: cooled, cachedTexts, cachedUsed,
+      cyclesDone, permanent: false
+    });
+    setSt(job.a, job.b, 'fail');
+  }
 }
 
 async function worker(idx) {
@@ -451,18 +541,44 @@ async function pump() {
   $('result').innerHTML = ''; $('clear').disabled = true;
   lim = PARALLEL; okStreak = 0;
   let stalled = 0;                                          // rounds in a row without a single new page
+  let deadWaits = 0;
   for (let round = 1; !stopFlag; round++) {
     const before = pagesDone;
     await Promise.all(Array.from({ length: PARALLEL }, (_, i) => worker(i)));
-    const retryable = failed.filter(f => !f.noNewApi);
-    const stuck = failed.filter(f => f.noNewApi);
-    if (!retryable.length || stopFlag || allDead) break;
-    stalled = pagesDone > before ? 0 : stalled + 1;
-    if (stalled >= 5 || round >= 40) break;
-    msg(`${retryable.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, নতুন API দিয়ে নিজে থেকে আবার চেষ্টা হচ্ছে (চেষ্টা ${round + 1})। কিছু করতে হবে না...`);
-    for (const f of retryable) setSt(f.a, f.b, 'retry');
-    await sleep(Math.min(3000 * (stalled + 1), 30000));
-    for (const f of retryable) for (let p = f.a; p < f.b; p++) queue.push({ a: p, b: p + 1, skip: [...(f.skip || [])] });  // one page at a time, never reusing failed APIs
+    const retryable = failed.filter(f => !f.permanent && !f.cyclesDone);
+    const stuck = failed.filter(f => f.permanent || f.cyclesDone);
+    if (!retryable.length || stopFlag) break;
+    if (allDead) {
+      if (!hasTempDead() || deadWaits >= 2) break;
+      deadWaits++;
+      msg(`সব অনুবাদক সাময়িকভাবে ব্যস্ত, কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা হচ্ছে...`);
+      for (const f of retryable) setSt(f.a, f.b, 'retry');
+      await sleep(12000 * deadWaits);
+      clearTempDead();
+      for (const f of retryable) { f.skip = []; f.fresh = true; }
+    } else {
+      deadWaits = 0;
+      stalled = pagesDone > before ? 0 : stalled + 1;
+      if (stalled >= 6 || round >= 40) break;
+      const freshCycle = retryable.some(f => f.fresh);
+      msg(`${retryable.reduce((n, f) => n + f.b - f.a, 0)} পৃষ্ঠা হয়নি, ${freshCycle ? 'কিছুক্ষণ অপেক্ষা করে সব API দিয়ে নতুন করে' : 'নতুন API দিয়ে নিজে থেকে'} আবার চেষ্টা হচ্ছে (চেষ্টা ${round + 1})। কিছু করতে হবে না...`);
+      for (const f of retryable) setSt(f.a, f.b, 'retry');
+      await sleep(Math.min((freshCycle ? 8000 : 3000) * (stalled + 1), 30000));
+    }
+    for (const f of retryable) {
+      for (let p = f.a; p < f.b; p++) {
+        queue.push({
+          a: p, b: p + 1,
+          skip: [...(f.skip || [])],
+          partial: f.partial || {},
+          ocr: f.ocr !== undefined ? f.ocr : undefined,
+          cycles: f.cycles || 0,
+          fresh: !!f.fresh,
+          cachedTexts: f.cachedTexts || null,
+          cachedUsed: f.cachedUsed || []
+        });
+      }
+    }
     failed = stuck;
   }
   let ready = false;
@@ -471,12 +587,67 @@ async function pump() {
     catch (e) { msg('❌ চূড়ান্ত চেক ফেল, আউটপুট দেওয়া হলো না: ' + e.message, true); }
   } else {
     progress();
-    msg($('msg').textContent + ' — সব পৃষ্ঠা পাস না করা পর্যন্ত ডাউনলোড দেওয়া হবে না।' +
+    msg($('msg').textContent + ' — সব পৃষ্ঠা পাস না করা পর্যন্ত পূর্ণ বাংলা ডাউনলোড দেওয়া হবে না।' +
         (failed.length ? ' প্রথম এরর: ' + failed[0].err : ''), true);
+    showMixedOption();
   }
-  if (!ready && (failed.some(f => !f.noNewApi) || queue.length)) $('retry').style.display = '';
+  if (!ready && (failed.some(f => !f.permanent) || queue.length)) $('retry').style.display = '';
   $('stop').disabled = true; $('go').disabled = false; $('file').disabled = false;
   $('clear').disabled = false;
+}
+
+function showMixedOption() {
+  if (!srcDoc || !total || pagesDone <= 0) return;
+  const origCount = Math.max(0, total - pagesDone);
+  if (!origCount) return;
+  $('result').innerHTML = '';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'dlmix';
+  btn.textContent = `ব্যর্থ পৃষ্ঠা আসল রেখে সব PDF ডাউনলোড করুন (${pagesDone} বাংলা + ${origCount} আসল)`;
+  btn.onclick = () => buildMixedDownload(btn);
+  const hint = document.createElement('div');
+  hint.className = 'dlhint';
+  hint.textContent = 'কনভার্ট হওয়া ও না-হওয়া সব পৃষ্ঠা মূল ক্রম (অর্ডার) ঠিক রেখে একটাই PDF হবে।';
+  $('result').appendChild(btn);
+  $('result').appendChild(hint);
+}
+
+/* download all pages in exact original order: converted Bangla where available, original page where failed/missing */
+async function buildMixedDownload(btn) {
+  if (!srcDoc || !total) return;
+  if (btn) btn.disabled = true;
+  try {
+    msg('কনভার্ট হওয়া ও আসল পৃষ্ঠা ক্রম ঠিক রেখে জোড়া লাগানো হচ্ছে...');
+    const out = await PDFDocument.create();
+    const keptOriginal = [];
+    const doneKeys = Object.keys(done).map(Number);
+    for (let p = 0; p < total; p++) {
+      const k = doneKeys.find(a => a <= p && done[a].b > p);
+      const e = k !== undefined ? done[k] : null;
+      if (e) {
+        const d = await PDFDocument.load(e.bytes);
+        (await out.copyPages(d, [p - e.a])).forEach(x => out.addPage(x));
+      } else {
+        (await out.copyPages(srcDoc, [p])).forEach(x => out.addPage(x));
+        keptOriginal.push((labels.length ? labels[p] : p) + 1);
+      }
+    }
+    const bytes = await out.save();
+    if (out.getPageCount() !== total) throw new Error('পৃষ্ঠা সংখ্যা মিলছে না');
+    if (dlUrl) URL.revokeObjectURL(dlUrl);
+    dlUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    const a = document.createElement('a');
+    a.href = dlUrl;
+    a.download = fileName.replace(/\.pdf$/i, '') + '_bangla_mixed.pdf';
+    document.body.appendChild(a); a.click(); a.remove();
+    const listText = keptOriginal.slice(0, 25).join(', ') + (keptOriginal.length > 25 ? '...' : '');
+    msg(`✅ মোট ${total} পৃষ্ঠার PDF ডাউনলোড হয়েছে (ক্রম ঠিক আছে) • বাংলা: ${total - keptOriginal.length} • আসল রাখা পৃষ্ঠা: ${listText}`);
+  } catch (err) {
+    msg('❌ মিক্সড PDF তৈরি করা যায়নি: ' + err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function pageInfo(doc, n) {
@@ -532,6 +703,7 @@ function reset() {
   if (openEntry && openEntry.doc) openEntry.doc.destroy();
   if (viewDoc) viewDoc.destroy();
   dlUrl = ''; openEntry = viewDoc = srcDoc = null; token++;
+  dead.clear(); allDead = false;
   done = {}; failed = []; queue = []; srcInfo = []; engines = new Set(); total = pagesDone = reviewN = checkedN = 0; ocrFail = false; st = []; labels = []; drawGrid();
   for (const id of ['c1', 'c2']) $(id).width = $(id).height = 0;
   $('result').innerHTML = ''; $('layout').classList.remove('working'); $('w2').textContent = EMPTY; $('w2').style.display = ''; $('of').textContent = $('orig').textContent = ''; $('pg').value = 1; $('dlone').disabled = true; $('fill').style.width = '0';
@@ -672,10 +844,20 @@ $('go').onclick = async () => {
 };
 $('stop').onclick = () => { stopFlag = true; msg('থামানো হচ্ছে...'); };
 $('retry').onclick = () => {
-  const retryable = failed.filter(f => !f.noNewApi);
-  if (!retryable.length) return msg('এই পৃষ্ঠাগুলোর জন্য আর কোনো নতুন API বাকি নেই।', true);
-  queue = queue.concat(retryable.map(f => ({ a: f.a, b: f.b, skip: [...(f.skip || [])] })));
-  failed = failed.filter(f => f.noNewApi);
+  const retryable = failed.filter(f => !f.permanent);
+  if (!retryable.length) return msg('এই পৃষ্ঠাগুলো পুনরায় চেষ্টা করা যাবে না (যেমন ৪ MB এর বেশি বড়)।', true);
+  clearTempDead();
+  queue = queue.concat(retryable.map(f => ({
+    a: f.a, b: f.b,
+    skip: [],                                      // manual retry starts fresh with all available APIs
+    partial: f.cyclesDone ? {} : (f.partial || {}),
+    ocr: f.ocr !== undefined ? f.ocr : undefined,
+    cycles: 0,
+    fresh: true,
+    cachedTexts: null,
+    cachedUsed: []
+  })));
+  failed = failed.filter(f => f.permanent);
   pump();
 };
 </script>
