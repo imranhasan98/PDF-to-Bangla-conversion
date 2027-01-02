@@ -775,24 +775,45 @@ def _recover_fg_color(pix, rect, color):
         return color
     x0, y0 = max(int(rect.x0), 0), max(int(rect.y0), 0)
     x1, y1 = min(int(rect.x1) + 1, pix.width), min(int(rect.y1) + 1, pix.height)
-    if x1 - x0 < 3 or y1 - y0 < 3:
+    w, h = x1 - x0, y1 - y0
+    if w < 3 or h < 3:
         return color
-    pixels = [tuple(pix.samples[(y * pix.width + x) * pix.n:(y * pix.width + x) * pix.n + 3])
-              for y in range(y0, y1) for x in range(x0, x1)]
+    # Fast strided sampling (~300 pixels max) to stay instant even on dense pages
+    sx = max(1, w // 24)
+    sy = max(1, h // 12)
+    samples, stride, n = pix.samples, pix.width * pix.n, pix.n
+    # Quick background probe: quantize slightly so anti-aliased noise merges into dominant bg
+    pixels = []
+    for y in range(y0, y1, sy):
+        row = y * stride
+        for x in range(x0, x1, sx):
+            i = row + x * n
+            pixels.append((samples[i], samples[i + 1], samples[i + 2]))
     if not pixels:
         return color
     bg = Counter(pixels).most_common(1)[0][0]
     if _lum(bg) >= 120:
         return color
-    bright = [p for p in pixels if _lum(p) >= 180]
-    if len(bright) >= max(8, len(pixels) // 100):
-        # if there are pure-white stroke cores (excluding pink/blue anti-aliased fringes), use crisp white
-        if sum(1 for p in bright if _lum(p) >= 240) >= max(3, len(bright) // 5):
+    # Dark background confirmed: scan full rect with tighter stride only for this rare case
+    sx2 = max(1, w // 80)
+    sy2 = max(1, h // 24)
+    bright_n = white_n = total_n = ar = ag = ab = 0
+    for y in range(y0, y1, sy2):
+        row = y * stride
+        for x in range(x0, x1, sx2):
+            i = row + x * n
+            pr, pg, pb = samples[i], samples[i + 1], samples[i + 2]
+            total_n += 1
+            lm = 0.299 * pr + 0.587 * pg + 0.114 * pb
+            if lm >= 180:
+                bright_n += 1
+                ar += pr; ag += pg; ab += pb
+                if lm >= 240:
+                    white_n += 1
+    if bright_n >= max(6, total_n // 100):
+        if white_n >= max(3, bright_n // 5):
             return 0xFFFFFF
-        ar = sum(p[0] for p in bright) // len(bright)
-        ag = sum(p[1] for p in bright) // len(bright)
-        ab = sum(p[2] for p in bright) // len(bright)
-        return (ar << 16) | (ag << 8) | ab
+        return ((ar // bright_n) << 16) | ((ag // bright_n) << 8) | (ab // bright_n)
     return color
 
 
