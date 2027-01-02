@@ -711,6 +711,49 @@ def _split_span_by_cells(sp, cells, words):
     return [{**sp, "text": t, "bbox": b} for _, t, b in grouped]
 
 
+def _dominant_span_color(spans):
+    """Pick the text color used by the most non-whitespace characters."""
+    cnt = Counter()
+    for sp in spans:
+        w = len(sp.get("text", "").strip())
+        if w:
+            cnt[sp.get("color", 0)] += w
+    return cnt.most_common(1)[0][0] if cnt else 0
+
+
+def _lum(rgb):
+    return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+
+
+def _recover_fg_color(pix, rect, color):
+    """If PyMuPDF reported dark text color (e.g. CMYK/knockout/render-mode quirk) for visibly
+    light/white text on a dark/colored banner, recover the visible stroke color from the rendered page."""
+    r, g, b = (color >> 16) & 255, (color >> 8) & 255, color & 255
+    if _lum((r, g, b)) >= 90 or pix is None:
+        return color
+    x0, y0 = max(int(rect.x0), 0), max(int(rect.y0), 0)
+    x1, y1 = min(int(rect.x1) + 1, pix.width), min(int(rect.y1) + 1, pix.height)
+    if x1 - x0 < 3 or y1 - y0 < 3:
+        return color
+    pixels = [tuple(pix.samples[(y * pix.width + x) * pix.n:(y * pix.width + x) * pix.n + 3])
+              for y in range(y0, y1) for x in range(x0, x1)]
+    if not pixels:
+        return color
+    bg = Counter(pixels).most_common(1)[0][0]
+    if _lum(bg) >= 120:
+        return color
+    bright = [p for p in pixels if _lum(p) >= 180]
+    if len(bright) >= max(8, len(pixels) // 100):
+        # if there are pure-white stroke cores (excluding pink/blue anti-aliased fringes), use crisp white
+        if sum(1 for p in bright if _lum(p) >= 240) >= max(3, len(bright) // 5):
+            return 0xFFFFFF
+        ar = sum(p[0] for p in bright) // len(bright)
+        ag = sum(p[1] for p in bright) // len(bright)
+        ab = sum(p[2] for p in bright) // len(bright)
+        return (ar << 16) | (ag << 8) | ab
+    return color
+
+
 def table_blocks(page, name_cols, bold_fonts=frozenset()):
     """One paragraph per table cell, so whole sentences reach the translator.
     Columns that hold people's names are left exactly as they are."""
@@ -761,13 +804,22 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
                     first = ln[0]
                     bold = sum(len(x["text"]) for x in ln if x["flags"] & 16 or "bold" in x["font"].lower() or x["font"] in bold_fonts)
                     para = {"text": text, "rect": rect, "rects": [rect], "size": first["size"],
-                            "color": first["color"], "bold": bold * 2 > len(text), "rotate": 0,
-                            "align": "left", "cell": cell, "name": is_name}
+                            "color": _dominant_span_color(ln), "bold": bold * 2 > len(text), "rotate": 0,
+                            "align": "left", "cell": cell, "name": is_name, "color_cnt": Counter()}
+                    for x in ln:
+                        w = len(x["text"].strip())
+                        if w:
+                            para["color_cnt"][x["color"]] += w
                     pieces.append(para)
                 else:
                     para["text"] += ("\n" if is_name else " ") + text   # names keep their lines
                     para["rect"] |= rect
                     para["rects"].append(rect)
+                    for x in ln:
+                        w = len(x["text"].strip())
+                        if w:
+                            para["color_cnt"][x["color"]] += w
+                    para["color"] = para["color_cnt"].most_common(1)[0][0]
                 para["last"], para["end"] = text, rect.x1
     for i, pc in enumerate(pieces):          # each paragraph may use its cell down to the next one
         cell, r = pc["cell"], pc["rect"]
@@ -828,12 +880,16 @@ def get_blocks(page, name_cols=None):
                     last["rect"] |= r
                 else:
                     runs.append({"text": sp["text"], "rect": r, "size": sp["size"], "color": sp["color"],
-                                 "rotate": rotate, "n": 0, "bold_n": 0})
+                                 "rotate": rotate, "n": 0, "bold_n": 0, "color_cnt": Counter()})
                 runs[-1]["n"] += n
                 runs[-1]["bold_n"] += n if bold else 0
+                if n:
+                    runs[-1]["color_cnt"][sp["color"]] += n
             for run in runs:
                 run["text"] = run["text"].strip()
                 run["bold"] = run["bold_n"] * 2 > run["n"]
+                if run.get("color_cnt"):
+                    run["color"] = run["color_cnt"].most_common(1)[0][0]
             if not runs:
                 continue
             marked = len(runs) == 2 and MARKER.fullmatch(runs[0]["text"])
@@ -896,7 +952,7 @@ def get_blocks(page, name_cols=None):
         enc = [fr for fr in frames if mid in fr and fr.width >= r.width - 2 and fr.height >= r.height - 2]
         frame = min(enc, key=lambda fr: fr.get_area()) if enc else None
         grow = max(r.height, pc["size"] * 1.5)
-        up = pc["size"] * 0.35  # Bangla glyphs sit lower than Latin ones
+        up = pc["size"] * (0.75 if pc.get("lines", 1) == 1 else 0.5)  # offset NotoSansBengali's tall top ascent so text stays on the original baseline
         x0, x1 = r.x0, r.x1 + 1
         if frame:
             centered = abs((r.x0 + r.x1) / 2 - (frame.x0 + frame.x1) / 2) < 6 and r.height < pc["size"] * 1.8
@@ -917,7 +973,7 @@ def get_blocks(page, name_cols=None):
         if is_toc and toc_right is not None:
             x1 = toc_right
         pc["align"] = "center" if centered else ("right" if right_aligned else "left")
-        y0 = r.y0 - up
+        y0 = max(0, r.y0 - up)
         y1 = max(r.y1 + 2, min(r.y1 + grow, limit))
         if rule_limit is not None and pc.get("lines", 1) == 1:
             # keep single-line text (headers AND big titles) strictly above the horizontal line below it
@@ -1168,10 +1224,22 @@ def render_stage(pdf_bytes, texts, ocr=None):
         if not blocks:
             continue
         old_links = page.get_links()
-        pix = page.get_pixmap(dpi=72, alpha=False) if any(b.get("ocr") for b in blocks) else None
+        def _unchanged(b):
+            return not b.get("ocr") and mapping.get(b["text"], b["text"]) == b["text"]
+
+        need_pix = any(b.get("ocr") for b in blocks) or any(
+            not _unchanged(b) and _lum(((b["color"] >> 16) & 255, (b["color"] >> 8) & 255, b["color"] & 255)) < 90
+            for b in blocks
+        )
+        pix = page.get_pixmap(dpi=72, alpha=False) if need_pix else None
+        for b in blocks:
+            if not b.get("ocr") and not _unchanged(b):
+                b["color"] = _recover_fg_color(pix, b["rect"], b["color"])
         underlines = []
         bars = [d["rect"] for d in page.get_drawings() if d["rect"].height <= 1.6 and d["rect"].width > 4]
         for b in blocks:
+            if _unchanged(b):
+                continue
             for r in b.get("rects", [b["rect"]]):
                 mine = [u for u in bars if u.x0 >= r.x0 - 3 and u.x1 <= r.x1 + 6 and r.y1 - 4 <= u.y0 <= r.y1 + 2.5]
                 if mine and "cell" not in b and not b.get("ocr"):
@@ -1180,7 +1248,7 @@ def render_stage(pdf_bytes, texts, ocr=None):
                         b["underline"] = True
                     underlines += mine
         for b in blocks:
-            if b.get("ocr"):
+            if b.get("ocr") or _unchanged(b):
                 continue
             for r in b.get("rects", [b["rect"]]):
                 # only the middle band of each line, so neighbouring lines are not touched
@@ -1194,6 +1262,8 @@ def render_stage(pdf_bytes, texts, ocr=None):
             page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, text=1,
                                   graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
         for b in blocks:
+            if _unchanged(b):
+                continue
             if b.get("ocr"):                      # picture text: cover the old words with the picture's own colour
                 bg = dominant_colour(pix, b["rect"])
                 page.draw_rect(b["rect"] + (-1, -1, 1, 1), color=None, fill=bg, overlay=True)

@@ -617,3 +617,43 @@ def test_safe_box_recovers_from_inverted_or_collapsed_rects():
     valid = pymupdf.Rect(56, 35, 300, 54)
     assert app_mod._safe_box(valid, fallback, page_rect) == valid
 
+
+def test_unchanged_model_heading_stays_verbatim_and_aligned_with_tagline():
+    d = pymupdf.open()
+    pg = d.new_page(width=600, height=300)
+    pg.draw_rect(pymupdf.Rect(0, 120, 600, 260), fill=(0.88, 0.0, 0.08), width=0)
+    pg.insert_text((30, 210), "VC520", fontsize=44, color=(1, 1, 1), fontname="helv")
+    pg.insert_text((30, 230), "Enterprise Grade Conference System for Mid-to-Large Rooms", fontsize=11, color=(1, 1, 1), fontname="helv")
+    orig_vc = [ln["bbox"] for b in pg.get_text("dict")["blocks"] if b["type"] == 0
+               for ln in b["lines"] if "VC520" in "".join(s["text"] for s in ln["spans"])][0]
+    out, _ = app_mod.translate_pdf(
+        d.tobytes(),
+        engines=[("Fake", lambda xs: {t: "মাঝারি থেকে বড় রুমের জন্য এন্টারপ্রাইজ গ্রেড কনফারেন্স সিস্টেম" for t in xs})],
+    )
+    od = pymupdf.open(stream=out, filetype="pdf")
+    lines = [ln for b in od[0].get_text("dict")["blocks"] if b["type"] == 0 for ln in b["lines"]]
+    vc_ln = [ln for ln in lines if "VC520" in "".join(s["text"] for s in ln["spans"])][0]
+    bn_ln = [ln for ln in lines if any(app_mod.BN.search(s["text"]) for s in ln["spans"])][0]
+    # unchanged model title keeps exact original position, font and color
+    assert abs(vc_ln["bbox"][1] - orig_vc[1]) < 0.5
+    assert abs(vc_ln["bbox"][3] - orig_vc[3]) < 0.5
+    assert vc_ln["spans"][0]["color"] == 0xFFFFFF
+    assert bn_ln["spans"][0]["color"] == 0xFFFFFF
+    # Bangla tagline stays close to its original vertical baseline (no big drop)
+    assert abs(bn_ln["bbox"][3] - 233.3) < 3.0
+
+
+def test_recover_fg_color_restores_white_text_on_dark_banner():
+    d = pymupdf.open()
+    pg = d.new_page(width=400, height=150)
+    pg.draw_rect(pymupdf.Rect(0, 20, 400, 120), fill=(0.88, 0.0, 0.08), width=0)
+    pg.insert_text((20, 75), "Enterprise Grade System", fontsize=14, color=(1, 1, 1))
+    pix = pg.get_pixmap(dpi=72, alpha=False)
+    assert app_mod._recover_fg_color(pix, pymupdf.Rect(18, 58, 220, 82), 0x000000) == 0xFFFFFF
+
+    d2 = pymupdf.open()
+    p2 = d2.new_page(width=300, height=100)
+    p2.insert_text((20, 50), "Normal black text", fontsize=12, color=(0, 0, 0))
+    pix2 = p2.get_pixmap(dpi=72, alpha=False)
+    assert app_mod._recover_fg_color(pix2, pymupdf.Rect(18, 38, 150, 55), 0x000000) == 0x000000
+
