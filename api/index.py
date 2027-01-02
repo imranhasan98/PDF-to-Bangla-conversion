@@ -817,6 +817,9 @@ def _recover_fg_color(pix, rect, color):
     return color
 
 
+DIGIT_ROW = re.compile(r"^[\d\s\u2460-\u24ff\u2776-\u2793]+$")
+
+
 def table_blocks(page, name_cols, bold_fonts=frozenset()):
     """One paragraph per table cell, so whole sentences reach the translator.
     Columns that hold people's names are left exactly as they are."""
@@ -826,6 +829,9 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
                  for sp in ln["spans"] if sp["text"].strip()]
     tables = page.find_tables().tables
     page_words = page.get_text("words") if tables else []
+    page_images = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
+    page_draw_rects = [d["rect"] for d in page.get_drawings()
+                       if d["rect"].width > 3 and d["rect"].height > 3]
     all_cells = []
     for table in tables:
         areas.append(pymupdf.Rect(table.bbox))
@@ -853,7 +859,8 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
             is_name = not is_header and any(abs(cell.x0 - a) < 3 and abs(cell.x1 - b) < 3 for a, b in name_cols)
             lines = []
             for sp in sorted(mine, key=lambda x: (round(x["origin"][1]), x["bbox"][0])):
-                if lines and abs(sp["origin"][1] - lines[-1][-1]["origin"][1]) < sp["size"] * 0.5:
+                if (lines and abs(sp["origin"][1] - lines[-1][-1]["origin"][1]) < sp["size"] * 0.5
+                        and sp["bbox"][0] - lines[-1][-1]["bbox"][2] <= sp["size"] * 1.8):
                     lines[-1].append(sp)
                 else:
                     lines.append([sp])
@@ -863,13 +870,36 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
                 rect = pymupdf.Rect(ln[0]["bbox"])
                 for x in ln[1:]:
                     rect |= pymupdf.Rect(x["bbox"])
-                new = para is None or not is_name and (re.match(r"^([•▪●\-–]|\d+[.)])\s", text) or (
-                    para["last"].endswith((".", ":")) and para["end"] < cell.x0 + cell.width * 0.6))
+                first = ln[0]
+                ln_color = _dominant_span_color(ln)
+                is_digit_row = bool(DIGIT_ROW.match(text))
+                if para is None:
+                    new = True
+                else:
+                    prev_r = para["rects"][-1]
+                    gap_y = rect.y0 - prev_r.y1
+                    max_sz = max(first["size"], para["size"])
+                    size_diff = abs(first["size"] - para["size"]) > 1.2
+                    big_gap = gap_y > max_sz * 1.1
+                    img_between = any(
+                        ir.height > 12 and ir.y0 >= prev_r.y1 - 2 and ir.y1 <= rect.y0 + 2
+                        and min(ir.x1, cell.x1) - max(ir.x0, cell.x0) > 10
+                        for ir in page_images
+                    )
+                    pr, pg_, pb = (para["color"] >> 16) & 255, (para["color"] >> 8) & 255, para["color"] & 255
+                    lr, lg, lb = (ln_color >> 16) & 255, (ln_color >> 8) & 255, ln_color & 255
+                    color_break = gap_y > max_sz * 0.4 and (abs(pr - lr) + abs(pg_ - lg) + abs(pb - lb)) > 60
+                    prev_digit_row = bool(DIGIT_ROW.match(para["last"]))
+                    # Keep widely separated horizontal spans (e.g. diagram callout digits) on the same row apart
+                    same_row_far = abs(rect.y0 - prev_r.y0) < max_sz * 0.5 and rect.x0 - prev_r.x1 > max_sz * 1.5
+                    new = (size_diff or big_gap or img_between or color_break
+                           or is_digit_row or prev_digit_row or same_row_far
+                           or (not is_name and (re.match(r"^([•▪●\-–]|\d+[.)])\s", text) or (
+                               para["last"].endswith((".", ":")) and para["end"] < cell.x0 + cell.width * 0.6))))
                 if new:
-                    first = ln[0]
                     bold = sum(len(x["text"]) for x in ln if x["flags"] & 16 or "bold" in x["font"].lower() or x["font"] in bold_fonts)
                     para = {"text": text, "rect": rect, "rects": [rect], "size": first["size"],
-                            "color": _dominant_span_color(ln), "bold": bold * 2 > len(text), "rotate": 0,
+                            "color": ln_color, "bold": bold * 2 > len(text), "rotate": 0,
                             "align": "left", "cell": cell, "name": is_name, "color_cnt": Counter()}
                     for x in ln:
                         w = len(x["text"].strip())
@@ -886,13 +916,10 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
                             para["color_cnt"][x["color"]] += w
                     para["color"] = para["color_cnt"].most_common(1)[0][0]
                 para["last"], para["end"] = text, rect.x1
-    # Precompute small inline icons (images & small non-border drawings) so table text never overlaps them
-    page_images = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
-    page_draw_rects = [d["rect"] for d in page.get_drawings()
-                       if d["rect"].width > 3 and d["rect"].height > 3]
     for i, pc in enumerate(pieces):          # each paragraph may use its cell down to the next one
         cell, r = pc["cell"], pc["rect"]
-        below = [o["rect"].y0 for o in pieces[i + 1:] if o["cell"] == cell]
+        below = [o["rect"].y0 for o in pieces[i + 1:] if o["cell"] == cell and o["rect"].y0 >= r.y1 - 2
+                 and min(o["rect"].x1, cell.x1) - max(o["rect"].x0, r.x0) > 1]
         first = not any(o["cell"] == cell for o in pieces[:i])   # the first one may start at the cell top
         up = pc["size"] * 0.45
         # Keep vertically-centered table text near its original baseline instead of jumping to cell top
@@ -901,7 +928,7 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
         else:
             y0 = cell.y0 - pc["size"] * 0.2 if first else r.y0 - 1
         x1 = cell.x1 - 1
-        y1 = below[0] if below else cell.y1
+        y1 = min(below) if below else cell.y1
         # Collect small icon/logo boxes strictly inside this cell and clamp text box away from them
         icons = [ir for ir in page_images
                  if ir.width < cell.width * 0.85 and ir.height < cell.height * 0.85
@@ -920,6 +947,11 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
             elif ic.y0 >= r.y1 - 2 and ic.y0 < y1 and min(ic.x1, x1) - max(ic.x0, r.x0) > 2:
                 if ic.y0 - 1 > y0 + pc["size"] * 1.1:
                     y1 = min(y1, ic.y0 - 1)
+        # Also stop above any large diagram/image below this text (even if find_tables wrapped both into one fake cell)
+        for ir in page_images:
+            if ir.y0 >= r.y1 - 2 and ir.y0 < y1 and min(ir.x1, x1) - max(ir.x0, r.x0) > 10:
+                if ir.y0 - 1 > y0 + pc["size"] * 1.1:
+                    y1 = min(y1, ir.y0 - 1)
         pc["box"] = _safe_box(pymupdf.Rect(r.x0, y0, x1, y1), r, page.rect)
     return pieces, all_cells
 

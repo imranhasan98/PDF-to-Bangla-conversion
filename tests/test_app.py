@@ -808,3 +808,34 @@ def test_table_blocks_avoid_inline_icons_and_keep_vertical_center(monkeypatch):
     assert blks["DC jack"]["box"].y0 > 60  # stayed centered instead of jumping to cell top (50)
     assert blks["Micro HDMI port"]["box"].y1 <= 139.5
 
+
+def test_fake_table_cell_does_not_merge_heading_digits_and_section(monkeypatch):
+    # Reproduce PyMuPDF find_tables() returning one giant fake cell around
+    # "Left view" (brown, 14pt), diagram digits "1 2 3 4 5" (white, 9pt),
+    # and "About the chargeable USB port" (black, 11pt).
+    d = pymupdf.open()
+    pg = d.new_page(width=792, height=612)
+    pg.insert_text((40, 88), "Left view", fontsize=14, color=(0.5, 0.25, 0.2), fontname="hebo")
+    img = pymupdf.open()
+    ip = img.new_page(width=200, height=80)
+    ip.draw_rect(ip.rect, fill=(0.9, 0.9, 0.9))
+    pg.insert_image(pymupdf.Rect(60, 110, 260, 190), pixmap=ip.get_pixmap())
+    for k in range(1, 6):
+        pg.insert_text((80 + k * 25, 198), str(k), fontsize=9, color=(1, 1, 1), fontname="hebo")
+    pg.insert_text((40, 270), "About the chargeable USB port", fontsize=11, color=(0, 0, 0), fontname="hebo")
+
+    class FakeTable:
+        bbox = (20, 60, 320, 300)
+        cells = [(20, 60, 320, 300)]
+
+    monkeypatch.setattr(pymupdf.Page, "find_tables", lambda self, **kw: type("F", (), {"tables": [FakeTable]})())
+    blks = {b["text"]: b for b in app_mod.get_blocks(pg)}
+    assert "Left view" in blks
+    assert "About the chargeable USB port" in blks
+    assert not any("Left view" in t and "About" in t for t in blks)
+    # Brown heading keeps its color and stops above the laptop diagram (y=110)
+    assert blks["Left view"]["color"] != 0x000000
+    assert blks["Left view"]["box"].y1 <= 110
+    # Lower heading stays below the diagram
+    assert blks["About the chargeable USB port"]["box"].y0 >= 250
+
