@@ -826,9 +826,11 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
                  for sp in ln["spans"] if sp["text"].strip()]
     tables = page.find_tables().tables
     page_words = page.get_text("words") if tables else []
+    all_cells = []
     for table in tables:
         areas.append(pymupdf.Rect(table.bbox))
         cells = [pymupdf.Rect(c) for c in table.cells if c]
+        all_cells.extend(cells)
         spans = [part for sp in raw_spans for part in _split_span_by_cells(sp, cells, page_words)]
         # get_textbox() per cell rereads the whole page (over a minute on big tables), so use the spans
         inside = [(c, [sp for sp in spans if pymupdf.Point((sp["bbox"][0] + sp["bbox"][2]) / 2,
@@ -892,7 +894,7 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
         box = pymupdf.Rect(r.x0, cell.y0 - up if first else r.y0 - 1, cell.x1 - 1,
                            below[0] if below else cell.y1 + down)
         pc["box"] = _safe_box(box, r, page.rect)
-    return pieces, areas
+    return pieces, all_cells
 
 
 def _safe_box(box, fallback, page_rect=None):
@@ -1310,13 +1312,58 @@ def render_stage(pdf_bytes, texts, ocr=None):
                     if sum(u.width for u in mine) >= r.width * 0.6:
                         b["underline"] = True
                     underlines += mine
-        for b in blocks:
-            if b.get("ocr") or _unchanged(b):
-                continue
+        redacted_blocks = [b for b in blocks if not b.get("ocr") and not _unchanged(b)]
+        redact_rects = []
+        for b in redacted_blocks:
             for r in b.get("rects", [b["rect"]]):
                 # only the middle band of each line, so neighbouring lines are not touched
                 cut = r.height * 0.25 if not b["rotate"] else 0.8
-                page.add_redact_annot(pymupdf.Rect(r.x0 + 0.5, r.y0 + cut, r.x1 - 0.5, r.y1 - cut), fill=False)
+                rr = pymupdf.Rect(r.x0 + 0.5, r.y0 + cut, r.x1 - 0.5, r.y1 - cut)
+                if rr.width > 0 and rr.height > 0:
+                    redact_rects.append(rr)
+        # Snapshot original page text & digit spans intersecting any redaction rect BEFORE redacting,
+        # so collateral-erased callout numbers (e.g. ①..⑤ or 1..5) can be restored cleanly without duplicates.
+        protected_digits = []
+        pre_redact_nums = Counter()
+        if redact_rects:
+            pre_redact_nums = numbers(page.get_text())
+            redacted_nums = Counter()
+            for b in redacted_blocks:
+                redacted_nums += numbers(b["text"])
+            seen_redacted = Counter()
+            for blk in page.get_text("dict")["blocks"]:
+                if blk.get("type") != 0:
+                    continue
+                for ln in blk["lines"]:
+                    for sp in ln["spans"]:
+                        txt = sp["text"].strip()
+                        if not txt or not numbers(txt):
+                            continue
+                        sr = pymupdf.Rect(sp["bbox"])
+                        if not any(sr.intersects(rr) for rr in redact_rects):
+                            continue
+                        mid = (sr.tl + sr.br) / 2
+                        owner = any(
+                            any(mid in br + (-1, -1, 1, 1) for br in b.get("rects", [b["rect"]]))
+                            and not (numbers(txt) - numbers(b["text"]))
+                            for b in redacted_blocks
+                        )
+                        if owner:
+                            sp_n = numbers(txt)
+                            if re.search(r"[^\W\d_]{2}", txt) or not (seen_redacted + sp_n - redacted_nums):
+                                seen_redacted += sp_n
+                                continue
+                        elif re.search(r"[^\W\d_]{2}", txt):
+                            continue
+                        protected_digits.append({
+                            "text": sp["text"],
+                            "origin": sp["origin"],
+                            "size": max(sp["size"], 5),
+                            "color": sp["color"],
+                            "bbox": sr,
+                        })
+        for rr in redact_rects:
+            page.add_redact_annot(rr, fill=False)
         # remove old text only, keep images and drawings
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
         if underlines:    # only drawings fully inside these small boxes are removed, not borders
@@ -1387,6 +1434,39 @@ def render_stage(pdf_bytes, texts, ocr=None):
                 )
             if spare < 0:
                 raise CheckFailed(f"Output check failed: lekha bosano jay nai: '{b['text'][:60]}'")
+        # Restore any collateral-erased digit span only if its digits are still missing from the page
+        if protected_digits:
+            missing_nums = pre_redact_nums - numbers(page.get_text())
+            if missing_nums:
+                cur_words = page.get_text("words")
+                for sp in protected_digits:
+                    sp_nums = numbers(sp["text"])
+                    if not (missing_nums & sp_nums):
+                        continue
+                    sr = sp["bbox"]
+                    found_nums = Counter()
+                    for w in cur_words:
+                        if pymupdf.Rect(w[:4]).intersects(sr):
+                            found_nums += numbers(w[4])
+                    still_missing = sp_nums - found_nums
+                    if not (still_missing & missing_nums):
+                        continue
+                    r_, g_, b_ = (sp["color"] >> 16) & 255, (sp["color"] >> 8) & 255, sp["color"] & 255
+                    if sp["text"].isascii():
+                        page.insert_text(sp["origin"], sp["text"], fontsize=sp["size"],
+                                         color=(r_ / 255, g_ / 255, b_ / 255), fontname="helv")
+                    else:
+                        sp_css = (
+                            "@font-face{font-family:ns;src:url(NotoSans-Regular.ttf);}"
+                            f"*{{font-family:ns;font-size:{sp['size']:.1f}pt;color:rgb({r_},{g_},{b_});"
+                            "line-height:1.0;margin:0;padding:0;}}"
+                        )
+                        sp_ret, _ = page.insert_htmlbox(sr + (-2, -2, 2, 2), f"<p>{html.escape(sp['text'])}</p>",
+                                                        css=sp_css, archive=archive, scale_low=0)
+                        if sp_ret < 0:
+                            page.insert_htmlbox(sr + (-4, -4, 4, 4), f"<p>{html.escape(sp['text'])}</p>",
+                                                css=sp_css, archive=archive, scale_low=0)
+                    missing_nums -= sp_nums
         kept = [pymupdf.Rect(x["from"]) for x in page.get_links()]
         for link in old_links:          # redaction removes links: put them back
             if pymupdf.Rect(link["from"]) not in kept:

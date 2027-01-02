@@ -684,3 +684,70 @@ def test_spec_acronym_lists_and_bare_domains_stay_verbatim():
     for s in translate:
         assert not app_mod.is_technical(s), s
 
+
+def test_collateral_redaction_preserves_callout_digits(monkeypatch):
+    # Simulate a table cell whose redaction rect overlaps an orphan callout digit span
+    # that was not included in any translated block's text.
+    d = pymupdf.open()
+    pg = d.new_page(width=400, height=200)
+    for y in (50, 100):
+        pg.draw_rect(pymupdf.Rect(50, y, 300, y + 0.5), fill=(0, 0, 0), width=0)
+    for x in (50, 300):
+        pg.draw_rect(pymupdf.Rect(x, 50, x + 0.5, 100.5), fill=(0, 0, 0), width=0)
+    pg.insert_text((55, 78), "3", fontsize=9)
+    pg.insert_text((80, 78), "Micro HDMI port", fontsize=9)
+    pdf = d.tobytes()
+
+    orig_get_blocks = app_mod.get_blocks
+
+    def fake_get_blocks(page, name_cols=None):
+        blks = [b for b in orig_get_blocks(page, name_cols) if "Micro HDMI" in b["text"]]
+        # Force the translated block's rect to overlap the orphan "3" callout
+        for b in blks:
+            wide = pymupdf.Rect(50, b["rect"].y0, b["rect"].x1, b["rect"].y1)
+            b["rect"] = wide
+            b["rects"] = [wide]
+        return blks
+
+    monkeypatch.setattr(app_mod, "get_blocks", fake_get_blocks)
+    out, _ = app_mod.translate_pdf(pdf, engines=[("Fake", lambda xs: {t: "মাইক্রো HDMI পোর্ট" for t in xs})])
+    od = pymupdf.open(stream=out, filetype="pdf")
+    assert "3" in app_mod.numbers(od[0].get_text())
+
+
+def test_collateral_redaction_preserves_multi_callout_without_english_dup(monkeypatch):
+    # Blue circle "3" overlaps a translated "Chargeable USB 3.0 port" span;
+    # "3" must survive and "Chargeable USB 3.0" must NOT be restored in English.
+    d = pymupdf.open()
+    pg = d.new_page(width=450, height=260)
+    for i, label in enumerate(("DC jack", "Chargeable USB 3.0 port", "Micro HDMI port", "Wired LAN port", "Memory card slot"), 1):
+        y = 50 + i * 32
+        pg.draw_rect(pymupdf.Rect(40, y - 14, 380, y + 14), color=(0, 0, 0), width=0.5)
+        pg.insert_text((48, y + 3), str(i), fontsize=9)
+        pg.insert_text((72, y + 3), label, fontsize=9)
+    pdf = d.tobytes()
+
+    orig_get_blocks = app_mod.get_blocks
+
+    def fake_get_blocks(page, name_cols=None):
+        blks = [b for b in orig_get_blocks(page, name_cols) if len(b["text"]) > 2]
+        for b in blks:
+            wide = pymupdf.Rect(42, b["rect"].y0, b["rect"].x1, b["rect"].y1)
+            b["rect"] = wide
+            b["rects"] = [wide]
+        return blks
+
+    def fake_tr(xs):
+        return {
+            t: ("চার্জযোগ্য USB ৩.০ পোর্ট" if "3.0" in t else "বাংলা লেবেল")
+            for t in xs
+        }
+
+    monkeypatch.setattr(app_mod, "get_blocks", fake_get_blocks)
+    out, _ = app_mod.translate_pdf(pdf, engines=[("Fake", fake_tr)])
+    od = pymupdf.open(stream=out, filetype="pdf")
+    txt = od[0].get_text()
+    assert "Chargeable" not in txt
+    nums = app_mod.numbers(txt)
+    assert nums["1"] >= 1 and nums["2"] >= 1 and nums["3"] >= 2 and nums["4"] >= 1 and nums["5"] >= 1
+
