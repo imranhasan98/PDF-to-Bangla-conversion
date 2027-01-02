@@ -751,3 +751,60 @@ def test_collateral_redaction_preserves_multi_callout_without_english_dup(monkey
     nums = app_mod.numbers(txt)
     assert nums["1"] >= 1 and nums["2"] >= 1 and nums["3"] >= 2 and nums["4"] >= 1 and nums["5"] >= 1
 
+
+def test_get_blocks_does_not_merge_different_rows_or_sizes(monkeypatch):
+    # Mimic PyMuPDF emitting "Left view", diagram digits "1 2 3 4 5", and
+    # "About the chargeable USB port" inside a single line entry.
+    d = pymupdf.open()
+    pg = d.new_page(width=792, height=612)
+    fake_dict = {
+        "blocks": [{
+            "type": 0,
+            "lines": [{
+                "dir": (1.0, 0.0),
+                "spans": [
+                    {"text": "Left view", "bbox": (40, 75, 110, 92), "size": 14, "color": 0x804030, "flags": 16, "font": "Helvetica-Bold"},
+                    {"text": "1", "bbox": (120, 195, 126, 205), "size": 9, "color": 0xFFFFFF, "flags": 16, "font": "Helvetica-Bold"},
+                    {"text": "2", "bbox": (140, 195, 146, 205), "size": 9, "color": 0xFFFFFF, "flags": 16, "font": "Helvetica-Bold"},
+                    {"text": "About the chargeable USB port", "bbox": (40, 260, 220, 274), "size": 11, "color": 0x000000, "flags": 16, "font": "Helvetica-Bold"},
+                ],
+            }],
+        }]
+    }
+    orig_get_text = pymupdf.Page.get_text
+
+    def patched_get_text(self, option="text", *a, **kw):
+        if option == "dict":
+            return fake_dict
+        return orig_get_text(self, option, *a, **kw)
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", patched_get_text)
+    monkeypatch.setattr(pymupdf.Page, "find_tables", lambda self, **kw: type("F", (), {"tables": []})())
+    texts = [b["text"] for b in app_mod.get_blocks(pg)]
+    assert "Left view" in texts
+    assert "About the chargeable USB port" in texts
+    assert not any("Left view" in t and "About" in t for t in texts)
+
+
+def test_table_blocks_avoid_inline_icons_and_keep_vertical_center(monkeypatch):
+    d = pymupdf.open()
+    pg = d.new_page(width=500, height=250)
+    # Cell 1: centered text with icon to the right
+    pg.draw_rect(pymupdf.Rect(50, 50, 220, 110), color=(0, 0, 0), width=0.5)
+    pg.insert_text((70, 83), "DC jack", fontsize=10, fontname="hebo")
+    pg.draw_rect(pymupdf.Rect(140, 72, 165, 86), fill=(0.2, 0.2, 0.2), width=0)  # right-side icon
+    # Cell 2: text with logo drawing directly below it
+    pg.draw_rect(pymupdf.Rect(50, 110, 220, 165), color=(0, 0, 0), width=0.5)
+    pg.insert_text((70, 128), "Micro HDMI port", fontsize=10, fontname="hebo")
+    pg.draw_rect(pymupdf.Rect(70, 140, 130, 152), fill=(0.1, 0.1, 0.1), width=0)  # HDMI logo below
+
+    class Table:
+        bbox = (50, 50, 220, 165)
+        cells = [(50, 50, 220, 110), (50, 110, 220, 165)]
+
+    monkeypatch.setattr(pymupdf.Page, "find_tables", lambda self, **kw: type("F", (), {"tables": [Table]})())
+    blks = {b["text"]: b for b in app_mod.get_blocks(pg)}
+    assert blks["DC jack"]["box"].x1 <= 139
+    assert blks["DC jack"]["box"].y0 > 60  # stayed centered instead of jumping to cell top (50)
+    assert blks["Micro HDMI port"]["box"].y1 <= 139.5
+

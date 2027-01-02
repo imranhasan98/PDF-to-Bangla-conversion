@@ -886,14 +886,41 @@ def table_blocks(page, name_cols, bold_fonts=frozenset()):
                             para["color_cnt"][x["color"]] += w
                     para["color"] = para["color_cnt"].most_common(1)[0][0]
                 para["last"], para["end"] = text, rect.x1
+    # Precompute small inline icons (images & small non-border drawings) so table text never overlaps them
+    page_images = [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()]
+    page_draw_rects = [d["rect"] for d in page.get_drawings()
+                       if d["rect"].width > 3 and d["rect"].height > 3]
     for i, pc in enumerate(pieces):          # each paragraph may use its cell down to the next one
         cell, r = pc["cell"], pc["rect"]
         below = [o["rect"].y0 for o in pieces[i + 1:] if o["cell"] == cell]
         first = not any(o["cell"] == cell for o in pieces[:i])   # the first one may start at the cell top
-        up, down = pc["size"] * 0.2, 0   # stay inside the cell, or letters cross the border lines
-        box = pymupdf.Rect(r.x0, cell.y0 - up if first else r.y0 - 1, cell.x1 - 1,
-                           below[0] if below else cell.y1 + down)
-        pc["box"] = _safe_box(box, r, page.rect)
+        up = pc["size"] * 0.45
+        # Keep vertically-centered table text near its original baseline instead of jumping to cell top
+        if first and len(pc.get("rects", [])) == 1 and r.y0 - cell.y0 > pc["size"] * 0.8:
+            y0 = max(cell.y0 + 1, r.y0 - up)
+        else:
+            y0 = cell.y0 - pc["size"] * 0.2 if first else r.y0 - 1
+        x1 = cell.x1 - 1
+        y1 = below[0] if below else cell.y1
+        # Collect small icon/logo boxes strictly inside this cell and clamp text box away from them
+        icons = [ir for ir in page_images
+                 if ir.width < cell.width * 0.85 and ir.height < cell.height * 0.85
+                 and ir.x0 >= cell.x0 - 1 and ir.x1 <= cell.x1 + 1
+                 and ir.y0 >= cell.y0 - 1 and ir.y1 <= cell.y1 + 1]
+        icons += [dr for dr in page_draw_rects
+                  if dr.width < cell.width * 0.6 and dr.height < cell.height * 0.6
+                  and dr.x0 >= cell.x0 + 1 and dr.x1 <= cell.x1 - 1
+                  and dr.y0 >= cell.y0 + 1 and dr.y1 <= cell.y1 - 1]
+        for ic in icons:
+            # Icon to the right of this text on the same row (e.g. DC jack / USB / Headset icon)
+            if ic.x0 >= r.x1 - 2 and min(ic.y1, r.y1) - max(ic.y0, r.y0) > 1:
+                if ic.x0 - 2 > r.x0 + max(16, r.width * 0.6):
+                    x1 = min(x1, ic.x0 - 2)
+            # Icon directly below this text in the same cell (e.g. HDMI logo, Kensington lock icon)
+            elif ic.y0 >= r.y1 - 2 and ic.y0 < y1 and min(ic.x1, x1) - max(ic.x0, r.x0) > 2:
+                if ic.y0 - 1 > y0 + pc["size"] * 1.1:
+                    y1 = min(y1, ic.y0 - 1)
+        pc["box"] = _safe_box(pymupdf.Rect(r.x0, y0, x1, y1), r, page.rect)
     return pieces, all_cells
 
 
@@ -937,7 +964,11 @@ def get_blocks(page, name_cols=None):
                 n = len(sp["text"].strip())
                 last = runs[-1] if runs else None
                 label = last and last["bold_n"] == last["n"] and not bold and last["text"].rstrip().endswith(":")
-                if last and not rotate and not label and r.x0 - last["rect"].x1 <= sp["size"] * 1.5:
+                is_super_sym = bool(re.fullmatch(r"[*™®†‡°\"'’”.,:;!?)\]]+", sp["text"].strip()))
+                same_row = last and (min(r.y1, last["rect"].y1) - max(r.y0, last["rect"].y0)) > 0.35 * min(r.height, last["rect"].height)
+                same_size = last and (abs(sp["size"] - last["size"]) <= 1.0 or is_super_sym)
+                same_gap = last and (-sp["size"] * 0.5 <= r.x0 - last["rect"].x1 <= sp["size"] * 1.5)
+                if last and not rotate and not label and same_row and same_size and same_gap:
                     last["text"] += sp["text"]
                     last["rect"] |= r
                 elif last and rotate:
