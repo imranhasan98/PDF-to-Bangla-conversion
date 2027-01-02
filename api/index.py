@@ -116,8 +116,47 @@ TECH_MULTIPATH = re.compile(
 )
 
 
+TECH_DOMAIN = re.compile(
+    r"^(?:https?://\S+|www\.\S+|(?:[A-Za-z0-9-]+\.)+(?:com|org|net|edu|gov|io|ai|co|info|biz|tv|me|us|uk|bd|de|jp|tw|cn)(?:/\S*)?)$",
+    re.I,
+)
+TECH_UNITS = frozenset({
+    "hz", "khz", "mhz", "ghz", "v", "mv", "kv", "a", "ma", "w", "mw", "kw",
+    "db", "spl", "mm", "cm", "m", "km", "in", "ft", "kg", "g", "mg",
+    "lb", "oz", "gb", "mb", "kb", "tb", "gbps", "mbps", "kbps", "fps", "px",
+    "ms", "sec", "min", "hr", "x", "vac", "vdc", "ac", "dc", "ph", "k",
+})
+
+
+def _is_spec_or_acronym_only(text):
+    """True for codec/acronym lists ('YUV, YUY2, MJPEG', 'AAC-LC', 'WDR, HDR') and
+    electrical/unit specs ('AC 100V ~ 240V, 50/60 Hz') that translators leave unchanged."""
+    if not re.search(r"[A-Za-z]", text):
+        return False
+    parts = re.findall(r"[A-Za-z0-9.°%]+", text)
+    if not parts:
+        return False
+    has_marker = False
+    for p in parts:
+        if re.search(r"\d", p):
+            has_marker = True
+            continue
+        if p.isupper() and len(p) <= 5:
+            has_marker = True
+            continue
+        if p.lower() in TECH_UNITS:
+            continue
+        return False
+    if not has_marker:
+        return False
+    has_digit = any(re.search(r"\d", p) for p in parts)
+    has_sep = bool(re.search(r"[,/\-~]", text))
+    # avoid skipping multi-word ALL-CAPS English headings like "START NOW" or "BUY HERE"
+    return has_digit or has_sep or len(parts) == 1
+
+
 def is_technical(text):
-    """CLI commands, terminal output, config lines and paths must stay verbatim in English."""
+    """CLI commands, terminal output, config lines, paths and pure spec/acronym codes must stay verbatim in English."""
     t = " ".join(text.split())
     if not t:
         return False
@@ -126,6 +165,9 @@ def is_technical(text):
     if any(p.match(t) for p in (TECH_PROMPT, TECH_PERM, TECH_DOT_KV, TECH_ASSIGN, TECH_MULTIPATH)):
         return True
     if TECH_PATH_FILE.fullmatch(t) or TECH_SPEC.fullmatch(t):
+        return True
+    tb = re.sub(r"^[•▪●◦‣–\uf0b7]\s*", "", t)
+    if TECH_DOMAIN.fullmatch(tb) or _is_spec_or_acronym_only(tb):
         return True
     if TECH_SNAKE_ONLY.fullmatch(t) and ":" not in t:
         return True

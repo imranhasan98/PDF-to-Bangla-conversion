@@ -657,3 +657,30 @@ def test_recover_fg_color_restores_white_text_on_dark_banner():
     pix2 = p2.get_pixmap(dpi=72, alpha=False)
     assert app_mod._recover_fg_color(pix2, pymupdf.Rect(18, 38, 150, 55), 0x000000) == 0x000000
 
+
+def test_spec_acronym_lists_and_bare_domains_stay_verbatim():
+    keep = [
+        "YUV, YUY2, MJPEG",
+        "• YUV, YUY2, MJPEG",
+        "AAC-LC",
+        "• AAC-LC",
+        "AC 100V ~ 240V, 50/60 Hz",
+        "• AC 100V ~ 240V, 50/60 Hz",
+        "WDR, HDR",
+        "RTSP, RTMP",
+        "averusa.com",
+    ]
+    for s in keep:
+        assert app_mod.is_technical(s), s
+    translate = [
+        "TECHNICAL SUPPORT",
+        "START NOW",
+        "Zoom: 36X* total zoom (12X optical zoom)",
+        "Network protocol: RTSP, RTMP",
+        "keep the 25 spare disks in the rack",
+        "©Copyright 2024, AVer Information Inc. All rights reserved.",
+        "14/12/2026",
+    ]
+    for s in translate:
+        assert not app_mod.is_technical(s), s
+
